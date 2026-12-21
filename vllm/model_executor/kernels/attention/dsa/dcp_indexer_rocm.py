@@ -20,10 +20,10 @@ def _pack_candidates_kernel(
     row_starts,
     output,
     rank,
-    rows: tl.constexpr,
+    rows,
     k: tl.constexpr,
-    width: tl.constexpr,
-    logits_stride0: tl.constexpr,
+    width,
+    logits_stride0,
     logits_stride1: tl.constexpr,
     indices_stride0: tl.constexpr,
     indices_stride1: tl.constexpr,
@@ -112,6 +112,18 @@ def _decode_selected_candidates(
     ids = 0xFFFFFFFF - (keys & 0xFFFFFFFF)
     ids = tl.where(keys != -9223372036854775808, ids, -1)
     tl.store(Output + row * OS + col * OCOL, ids, col < Width)
+
+
+def row_sharded_merge(packed: torch.Tensor, out: torch.Tensor, comm) -> None:
+    rows, k = packed.shape
+    local = rows // 4
+    exchange = torch.empty_like(packed)
+    splits = [local] * 4
+    comm.all_to_all_single(exchange, packed, splits, splits)
+    candidates = exchange.view(4, local, k).transpose(0, 1).reshape(local, 4 * k)
+    selected = torch.empty((local, k), device=out.device, dtype=out.dtype)
+    select_dcp_candidates(candidates, selected)
+    comm.all_gather(out, selected)
 
 
 def select_dcp_candidates(gathered: torch.Tensor, out: torch.Tensor) -> None:

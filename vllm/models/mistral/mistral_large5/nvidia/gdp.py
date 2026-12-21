@@ -12,7 +12,6 @@ import inspect
 import os
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
@@ -55,14 +54,17 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
 )
+from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
+    fused_recurrent_gdp_decode,
+)
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
+    gdp_gates,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
-    fused_recurrent_gated_delta_rule,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
     _LAYER_NORM_FWD_KERNEL,
@@ -485,30 +487,18 @@ def gated_delta_net_decode(
             accepted token. None starts from column 0.
 
     """
-    num_householder = k.shape[2]
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
-    # The recurrent kernel stores the state after every step, at the step's index:
-    # repeat each token's slot over its Householder steps so that the slot ends
-    # with the state after the token's last update.
-    output, _ = fused_recurrent_gated_delta_rule(
+    return fused_recurrent_gdp_decode(
         q=q,
         k=k,
         v=v,
+        ssm_state=ssm_state,
+        state_indices=state_indices,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
         g=g,
         beta=beta,
-        initial_state=ssm_state,
-        inplace_final_state=True,
-        cu_seqlens=query_start_loc * num_householder,
-        ssm_state_indices=state_indices.repeat_interleave(num_householder, dim=1),
-        # In steps: the last Householder step of the last accepted token.
-        num_accepted_tokens=(
-            None
-            if num_accepted_tokens is None
-            else num_accepted_tokens * num_householder
-        ),
         use_qk_l2norm_in_kernel=True,
     )
-    return output[0].unflatten(0, (-1, num_householder))[:, -1]
 
 
 def cake_window_slots(
@@ -574,7 +564,7 @@ def gated_delta_net_decode_fp32_state(
 ) -> None:
     """`gated_delta_net_decode` over a float32 `ssm_state`, in FlashInfer's Cake
     Gated DeltaProduct kernel, which applies each token's updates without
-    expanding them into steps and computes the log decay (as `compute_log_decay`
+    expanding them into steps and computes the log decay (as `gdp_gates`
     does, lower bound included) and the beta sigmoid itself, in float32.
 
     Args:
@@ -582,7 +572,7 @@ def gated_delta_net_decode_fp32_state(
         k: [tokens, heads, num_householder, key_dim].
         v: [tokens, heads, num_householder, value_dim]: the kernel needs as many
             value heads as query/key heads.
-        decay: [tokens, heads] decay logits, as for `compute_log_decay`.
+        decay: [tokens, heads] decay logits, as for `gdp_gates`.
         beta_logits: [tokens, heads, num_householder] pre-sigmoid strengths.
         a_log: [heads] log decay base parameter.
         dt_bias: [heads] decay bias parameter.
@@ -667,18 +657,6 @@ def _warmup_prefill_shapes(
         shapes += [(num_sequences, length) for length in sorted(lengths)]
         num_sequences *= 2
     return shapes
-
-
-def compute_log_decay(
-    a_log: torch.Tensor,
-    decay: torch.Tensor,
-    dt_bias: torch.Tensor,
-    lower_bound: float | None,
-) -> torch.Tensor:
-    log_decay = -a_log.float().exp() * F.softplus(decay.float() + dt_bias)
-    if lower_bound is not None:
-        log_decay = log_decay.clamp_min(lower_bound)
-    return log_decay
 
 
 class MistralGDPAttention(GatedDeltaNetAttention):
@@ -931,9 +909,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self, decay: torch.Tensor, beta_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The log decays and update strengths of the FLA and cuDNN kernels."""
-        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
         # In float32 as in training: in bf16, any beta above ~0.998 rounds to 1.
-        return g, beta_logits.float().sigmoid()
+        return gdp_gates(
+            self.A_log, decay, self.dt_bias, beta_logits, self.decay_lower_bound
+        )
 
     def _split_qkv(
         self, mixed_qkv: torch.Tensor
@@ -1379,19 +1358,21 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 window_slots,
             )
             return
-        g, beta = self._gates(decay, beta_logits)
-        output.copy_(
-            gated_delta_net_decode(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                ssm_state,
-                state_indices,
-                query_start_loc,
-                num_accepted_tokens,
-            )
+        fused_recurrent_gdp_decode(
+            q=q,
+            k=k,
+            v=v,
+            ssm_state=ssm_state,
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+            num_accepted_tokens=num_accepted_tokens,
+            decay=decay,
+            beta_logits=beta_logits,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            decay_lower_bound=self.decay_lower_bound,
+            out=output,
+            use_qk_l2norm_in_kernel=True,
         )
 
     def _forward_non_spec(

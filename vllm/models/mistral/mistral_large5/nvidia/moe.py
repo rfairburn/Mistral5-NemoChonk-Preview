@@ -11,7 +11,8 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import tensor_model_parallel_all_reduce, get_tp_group
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -274,6 +275,34 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
         return ClampedReLU2UnquantizedFusedMoEMethod(moe_config)
 
 
+def _reduce_pair(routed: torch.Tensor, shared: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    tp = get_tp_group()
+    if routed.shape == (3, 768) and shared.shape == (3, 3072):
+        assert tp.world_size == 4 and routed.dtype == shared.dtype == torch.bfloat16
+        assert routed.is_contiguous() and shared.is_contiguous()
+        comm = tp.device_communicator.pynccl_comm
+        assert comm is not None and not comm.disabled
+        a, b = torch.empty_like(routed), torch.empty_like(shared)
+        if not hasattr(_reduce_pair, 'verified') and torch.cuda.is_current_stream_capturing():
+            print('Round3 grouped MoE reductions captured', tp.rank_in_group, flush=True)
+            _reduce_pair.verified = True
+        comm.group_start()
+        try:
+            comm.all_reduce(routed, a)
+            comm.all_reduce(shared, b)
+        finally:
+            comm.group_end()
+        return a, b
+    return tp.all_reduce(routed), tp.all_reduce(shared)
+
+
+def _reduce_pair_fake(routed: torch.Tensor, shared: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(routed), torch.empty_like(shared)
+
+
+direct_register_custom_op(op_name="ml5_reduce_pair", op_func=_reduce_pair, fake_impl=_reduce_pair_fake)
+
+
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
 
@@ -349,6 +378,7 @@ class MistralLatentMoE(nn.Module):
             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
             score_bias, routing_function = self.router_biases, None
 
+        self.pair = uses_wide_residual and current_platform.is_rocm() and reduce_results and vllm_config.parallel_config.tensor_parallel_size == 4
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
             top_k=config.num_experts_per_tok,
@@ -367,7 +397,7 @@ class MistralLatentMoE(nn.Module):
             routed_scale_mode=RoutedScaleMode.ROUTER,
             router_logits_dtype=torch.float32,
             routed_experts_cls=ClampedReLU2RoutedExperts,
-            reduce_results=True,
+            reduce_results=not self.pair,
         )
         self.latent_size = latent_size
         self.hidden_size = hidden_size
@@ -377,8 +407,10 @@ class MistralLatentMoE(nn.Module):
             clamp_scale=clamp_scale,
             quant_config=quant_config,
             prefix=f"{prefix}.shared_experts",
-            reduce_results=reduce_results,
+            reduce_results=reduce_results and not self.pair,
         )
+        if self.pair:
+            assert self.experts.moe_config.skip_final_all_reduce
 
     def routed_prologue(
         self,
@@ -445,9 +477,14 @@ class MistralLatentMoE(nn.Module):
             router_logits, _ = self.gate(router_input)
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed_output = self.experts(routed_input, router_logits)
+        if self.pair:
+            assert scatter is None and gather_routed is None
+            shared_output = self.shared_experts(ffn_input)
+            routed_output, shared_output = torch.ops.vllm.ml5_reduce_pair(routed_output, shared_output)
         if scatter is not None:
             routed_output = scatter(routed_output)
         routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
-        shared_output = self.shared_experts(ffn_input)
+        if not self.pair:
+            shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output

@@ -34,6 +34,14 @@ def _e8m0_to_f32(scale_u8):
 
 
 @triton.jit
+def _gemv_e2m1_to_f32(code):
+    mag = code & 7
+    val = tl.where(mag > 1, (mag << 22) + (126 << 23), mag * (126 << 23))
+    bits = ((code >> 3) << 31) | val
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _fused_mxfp4_moe_gemv_kernel(
     a_ptr,
     b_ptr,
@@ -42,18 +50,18 @@ def _fused_mxfp4_moe_gemv_kernel(
     topk_ids_ptr,
     topk_w_ptr,
     expert_map_ptr,
-    N,
-    K,
-    stride_am,
-    stride_ak,
-    stride_be,
-    stride_bn,
-    stride_bk,
-    stride_bse,
-    stride_bsn,
-    stride_bsk,
-    stride_cm,
-    stride_cn,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_be: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bse: tl.constexpr,
+    stride_bsn: tl.constexpr,
+    stride_bsk: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
     top_k: tl.constexpr,
     A_IS_EXPANDED: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
@@ -121,8 +129,8 @@ def _fused_mxfp4_moe_gemv_kernel(
             (BLOCK_N, HALF_K),
         )
 
-        w_lo = _e2m1_to_f32(packed & 0xF) * sc_rep
-        w_hi = _e2m1_to_f32(packed >> 4) * sc_rep
+        w_lo = _gemv_e2m1_to_f32(packed & 0xF) * sc_rep
+        w_hi = _gemv_e2m1_to_f32(packed >> 4) * sc_rep
 
         acc += tl.sum(w_lo * a_lo[None, :] + w_hi * a_hi[None, :], axis=1)
 
@@ -285,10 +293,8 @@ def invoke_fused_mxfp4_moe_gemv(
     c_2d = c.view(num_slots, N)
     a_2d = a.view(-1, K)
 
-    if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024:
-        block_n, block_k = 16, 256
-    else:
-        block_n, block_k = 32, 128
+    block_k = 256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128
+    block_n = 16 if not a_is_expanded and num_tokens == 1 else 8
 
     grid = (num_slots, triton.cdiv(N, block_n))
     _fused_mxfp4_moe_gemv_kernel[grid](
@@ -317,7 +323,7 @@ def invoke_fused_mxfp4_moe_gemv(
         HAS_EXPERT_MAP=expert_map is not None,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        num_warps=4,
+        num_warps=1,
     )
 
 

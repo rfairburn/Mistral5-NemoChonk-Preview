@@ -22,6 +22,38 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 
+def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if x.shape[0] < 512:
+        return torch.nn.functional.linear(x, weight)
+    import ctypes as c
+    if not hasattr(_router_mm, "fn"):
+        lib = c.CDLL("librocblas.so.5")
+        fn = lib.rocblas_sgemm
+        v, i = c.c_void_p, c.c_int
+        fn.argtypes = [v,i,i,i,i,i,v,v,i,v,i,v,v,i]
+        _router_mm.fn = fn
+        print("Round4 FP32 rocBLAS router", x.shape[0], weight.stride(), flush=True)
+    a = x.contiguous()
+    out = a.new_empty((a.shape[0], weight.shape[0]))
+    assert weight.dtype == a.dtype == torch.float32 and weight.shape[1] == a.shape[1]
+    if weight.stride(1) != 1 or weight.stride(0) < weight.shape[1]:
+        return torch.nn.functional.linear(a, weight)
+    code = _router_mm.fn(torch.cuda.current_blas_handle(), 112, 111, weight.shape[0],
+                         a.shape[0], a.shape[1], c.byref(c.c_float(1)), weight.data_ptr(),
+                         weight.stride(0), a.data_ptr(), a.shape[1], c.byref(c.c_float(0)),
+                         out.data_ptr(), out.shape[1])
+    if code:
+        raise RuntimeError(f"rocBLAS router SGEMM failed: {code}")
+    return out
+
+
+def _router_mm_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(op_name="ml5_router_mm", op_func=_router_mm, fake_impl=_router_mm_fake)
+
+
 @PluggableLayer.register("gate_linear")
 class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:
@@ -390,6 +422,10 @@ class GateLinear(ReplicatedLinear):
             and x.dtype != self.weight.dtype
         ):
             x = x.to(self.weight.dtype)
+        if (current_platform.is_rocm() and self.is_unquantized and self.bias is None
+                and self.weight.shape == (512, 3072) and x.ndim == 2
+                and x.dtype == self.weight.dtype == self.out_dtype == torch.float32):
+            return self._return(torch.ops.vllm.ml5_router_mm(x, self.weight))
         base_output = super().forward(x)
         output_bias: Parameter | None = None
         if isinstance(base_output, tuple):

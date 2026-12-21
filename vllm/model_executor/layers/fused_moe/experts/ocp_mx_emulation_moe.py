@@ -340,8 +340,9 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     expert_map=expert_map,
                 )
             else:
+                tile_m = 64 if num_tokens >= 1920 else 16
                 sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                    fused_mxfp4_moe_align(topk_ids, 16, global_num_experts, expert_map)
+                    fused_mxfp4_moe_align(topk_ids, tile_m, global_num_experts, expert_map)
                 )
                 invoke_fused_mxfp4_moe_gemm(
                     hidden_states,
@@ -354,6 +355,7 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     num_tokens_post_padded,
                     top_k_div=top_k,
                     num_valid_tokens=num_tokens * top_k,
+                    block_size_m=tile_m,
                     mul_routed_weight=apply_router_weight_on_input,
                 )
                 self.activation(
@@ -372,6 +374,7 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     num_tokens_post_padded,
                     top_k_div=1,
                     num_valid_tokens=num_tokens * top_k,
+                    block_size_m=tile_m,
                     mul_routed_weight=mul_rw_gemm2,
                 )
             self._finalize_expert_output(

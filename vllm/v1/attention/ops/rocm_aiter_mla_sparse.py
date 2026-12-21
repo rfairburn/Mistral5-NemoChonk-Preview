@@ -1111,6 +1111,14 @@ def rocm_fp8_mqa_logits(
             q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
         )
     else:
+        if envs.VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL:
+            from vllm.v1.attention.ops.rocm_rdna_mqa_logits import (
+                try_rdna_fp8_mqa_logits,
+            )
+
+            logits = try_rdna_fp8_mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
+            if logits is not None:
+                return logits
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
 

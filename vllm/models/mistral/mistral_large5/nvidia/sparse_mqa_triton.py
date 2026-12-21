@@ -22,6 +22,7 @@ import torch
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -822,6 +823,15 @@ def _run_sparse_mqa(
     topk_len_arg = topk_length if topk_length is not None else q
     sm_scale_log2 = float(sm_scale) * LOG2E
     num_warps = 4 if block_h <= 32 else 8
+    block_n, stages = _BLOCK_N, 2
+    if is_fp8 and h_q == 16 and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1100
+
+        if on_gfx1100():
+            block_n, num_warps, stages = 16, 2, 1
+            if not hasattr(_run_sparse_mqa, "rdna_tile"):
+                print("Round4 sparse FP8 tile", block_n, num_warps, stages, flush=True)
+                _run_sparse_mqa.rdna_tile = True
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -848,12 +858,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=block_n,
                 GROUP_SIZE=_GROUP_SIZE,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=stages,
             )
         else:
             _sparse_mqa_bf16_final_kernel[grid](
@@ -918,12 +928,12 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=block_n,
             GROUP_SIZE=_GROUP_SIZE,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=stages,
         )
     else:
         _sparse_mqa_bf16_split_kernel[split_grid](
