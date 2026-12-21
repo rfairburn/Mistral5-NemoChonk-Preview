@@ -22,7 +22,7 @@ NUM_WARPS = [2, 4, 8, 16]
 # gfx1250 needs num_stages=1 on top of that: any deeper pipeline corrupts the
 # recurrent state and accuracy drops to zero. Root cause not established.
 if torch.version.hip:
-    from vllm.platforms.rocm import on_gfx1250
+    from vllm.platforms.rocm import on_gfx1100, on_gfx1250
 
     _CHUNK_DELTA_H_NUM_STAGES = [1] if on_gfx1250() else [2, 3]
 else:
@@ -35,6 +35,13 @@ def _prune_configs(configs, named_args, **kwargs):
     # hits get separate autotune keys, so each could pick a different one.
     if envs.VLLM_BATCH_INVARIANT:
         return [c for c in configs if c.num_warps == 4]
+    if torch.version.hip and on_gfx1100():
+        args = {**named_args, **kwargs}
+        if (args["H"], args["K"], args["V"], args["BT"]) == (6, 128, 64, 64) and all(
+            args[x].dtype == torch.bfloat16 for x in ("k", "v", "w")
+        ):
+            # Keep the FP32 state in registers and expose more value tiles per head.
+            return [triton.Config({"BV": 16}, num_warps=4, num_stages=2)]
     return configs
 
 

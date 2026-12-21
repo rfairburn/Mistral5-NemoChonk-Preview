@@ -42,6 +42,60 @@ def _gemv_e2m1_to_f32(code):
 
 
 @triton.jit
+def _match_expert_slots(ids, partners, slots, BLOCK: tl.constexpr):
+    slot = tl.program_id(0)
+    expert = tl.load(ids + slot)
+    i = tl.arange(0, BLOCK)
+    same = (tl.load(ids + i, i < slots, -1) == expert) & (expert >= 0)
+    # Even occurrences compute the next matching slot too. Odd ones skip.
+    odd = tl.sum((same & (i < slot)).to(tl.int32), 0) & 1
+    other = tl.min(tl.where(same & (i > slot), i, slots), 0)
+    tl.store(partners + slot, tl.where(odd, -1, other))
+
+
+@triton.jit
+def _w1_tile(a, b, scales, c, slot, other, expert, col, PAIR: tl.constexpr):
+    wp = b + expert * 393216 + col[:, None] * 384
+    sp = scales + expert * 24576 + col[:, None] * 24
+    acc = tl.zeros((8,), tl.float32)
+    if PAIR:
+        acc2 = tl.zeros((8,), tl.float32)
+    for k in range(0, 768, 128):
+        x = tl.load(a + (slot // 10) * 768 + k + tl.arange(0, 128)).to(tl.float32)
+        xl, xh = tl.split(tl.reshape(x, (64, 2)))
+        if PAIR:
+            z = tl.load(a + (other // 10) * 768 + k + tl.arange(0, 128)).to(tl.float32)
+            zl, zh = tl.split(tl.reshape(z, (64, 2)))
+        raw = tl.load(wp + k // 2 + tl.arange(0, 64)[None, :]).to(tl.int32)
+        sc = _e8m0_to_f32(tl.load(sp + k // 32 + tl.arange(0, 4)[None, :]))
+        f = tl.reshape(tl.broadcast_to(sc[:, :, None], (8, 4, 16)), (8, 64))
+        lo = _gemv_e2m1_to_f32(raw & 15) * f
+        hi = _gemv_e2m1_to_f32(raw >> 4) * f
+        acc += tl.sum(lo * xl[None, :] + hi * xh[None, :], 1)
+        if PAIR:
+            acc2 += tl.sum(lo * zl[None, :] + hi * zh[None, :], 1)
+    tl.store(c + slot * 1024 + col, acc.to(tl.bfloat16))
+    if PAIR:
+        tl.store(c + other * 1024 + col, acc2.to(tl.bfloat16))
+
+
+@triton.jit
+def _paired_w1(a, b, scales, c, ids, partners, slots):
+    slot = tl.program_id(1)
+    other = tl.load(partners + slot)
+    if other < 0:
+        return
+    expert = tl.load(ids + slot).to(tl.int32)
+    col = tl.program_id(0) * 8 + tl.arange(0, 8)
+    if expert < 0:
+        tl.store(c + slot * 1024 + col, tl.zeros((8,), tl.bfloat16))
+    elif other < slots:
+        _w1_tile(a, b, scales, c, slot, other, expert, col, True)
+    else:
+        _w1_tile(a, b, scales, c, slot, other, expert, col, False)
+
+
+@triton.jit
 def _fused_mxfp4_moe_gemv_kernel(
     a_ptr,
     b_ptr,
@@ -639,6 +693,35 @@ def invoke_fused_mxfp4_moe_gemv(
             num_warps=bk // 8,
         )
         return
+
+    if (
+        not a_is_expanded
+        and not mul_routed_weight
+        and expert_map is None
+        and top_k == 10
+        and 6 <= num_tokens <= 16
+        and b.shape == (512, 1024, 384)
+        and b_scale.shape == (512, 1024, 24)
+        and b.dtype == b_scale.dtype == torch.uint8
+        and a_2d.dtype == c_2d.dtype == torch.bfloat16
+        and all(t.is_contiguous() for t in (a_2d, b, b_scale, c_2d, flat_ids))
+        and torch.version.hip
+    ):
+        from vllm.platforms.rocm import on_gfx1100
+
+        if on_gfx1100():
+            partners = flat_ids.new_empty((num_slots,), dtype=torch.int32)
+            _match_expert_slots[(num_slots,)](
+                flat_ids,
+                partners,
+                num_slots,
+                triton.next_power_of_2(num_slots),
+                num_warps=1,
+            )
+            _paired_w1[(128, num_slots)](
+                a_2d, b, b_scale, c_2d, flat_ids, partners, num_slots, num_warps=1
+            )
+            return
 
     block_k = (
         256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128

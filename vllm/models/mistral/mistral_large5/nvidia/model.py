@@ -361,9 +361,38 @@ def _byrow(
     assert w1.shape == (4096, 3072) and w2.shape == (3072, 4096)
     assert x.dtype == w1.dtype == w2.dtype == torch.bfloat16
     if m >= 1024 and m % 4 == 0 and comm is not None and not comm.disabled:
-        partial = shared(x.chunk(4)[rank])
+        from vllm.distributed.device_communicators.cuda_communicator import (
+            CudaCommunicator,
+        )
+
+        device = tp.device_communicator
+        # Only bypass the dispatcher when PyNccl is the sole reduction backend.
+        if (
+            isinstance(device, CudaCommunicator)
+            and not envs.VLLM_BATCH_INVARIANT
+            and not envs.VLLM_USE_NCCL_SYMM_MEM
+            and (device.fi_ar_comm is None or device.fi_ar_comm.disabled)
+            and device.fi_pcie_ipc_ar_comm is None
+            and device.symm_mem_comm is None
+            and all(
+                c is None or c.disabled
+                for c in (device.ca_comm, device.qr_comm, device.aiter_ar_comm)
+            )
+        ):
+            main = torch.cuda.current_stream()
+            side = entry.stream
+            a = torch.empty_like(routed, memory_format=torch.contiguous_format)
+            src = routed.contiguous()
+            side.wait_stream(main)
+            comm.all_reduce(src, a, stream=side)
+            try:
+                partial = shared(x.chunk(4)[rank])
+            finally:
+                main.wait_stream(side)
+        else:
+            partial = shared(x.chunk(4)[rank])
+            a = tp.all_reduce(routed)
         assert partial.is_contiguous()
-        a = tp.all_reduce(routed)
         b = torch.empty_like(x, memory_format=torch.contiguous_format)
         comm.all_gather(b, partial)
         return a, b
