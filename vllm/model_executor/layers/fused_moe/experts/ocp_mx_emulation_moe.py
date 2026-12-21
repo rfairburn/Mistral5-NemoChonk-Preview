@@ -341,8 +341,17 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                 )
             else:
                 tile_m = 64 if num_tokens >= 1920 else 16
+                adaptive = False
+                if tile_m == 64 and current_platform.is_rocm() and expert_map is None:
+                    from vllm.platforms.rocm import on_gfx1100
+
+                    adaptive = (
+                        on_gfx1100() and global_num_experts == 512 and top_k == 10
+                    )
                 sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                    fused_mxfp4_moe_align(topk_ids, tile_m, global_num_experts, expert_map)
+                    fused_mxfp4_moe_align(
+                        topk_ids, tile_m, global_num_experts, expert_map
+                    )
                 )
                 invoke_fused_mxfp4_moe_gemm(
                     hidden_states,
@@ -356,6 +365,7 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     top_k_div=top_k,
                     num_valid_tokens=num_tokens * top_k,
                     block_size_m=tile_m,
+                    adaptive_tail=adaptive,
                     mul_routed_weight=apply_router_weight_on_input,
                 )
                 self.activation(
@@ -375,6 +385,7 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     top_k_div=1,
                     num_valid_tokens=num_tokens * top_k,
                     block_size_m=tile_m,
+                    adaptive_tail=adaptive,
                     mul_routed_weight=mul_rw_gemm2,
                 )
             self._finalize_expert_output(

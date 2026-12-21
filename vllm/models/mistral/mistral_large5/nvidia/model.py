@@ -28,8 +28,10 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -112,7 +114,12 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    direct_register_custom_op,
+)
 
 logger = init_logger(__name__)
 
@@ -303,6 +310,52 @@ def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None
     return name
 
 
+class _MixerOverlap:
+    def __init__(self, mlp: MistralLatentMoE, stream: torch.cuda.Stream) -> None:
+        self.mlp = mlp
+        self.stream = stream
+
+
+def _mixer_routed(
+    partial: torch.Tensor,
+    shortcut: torch.Tensor,
+    name: LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    entry = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    mlp = entry.mlp
+    tp = get_tp_group()
+    comm = getattr(tp.device_communicator, "pynccl_comm", None)
+    side = entry.stream
+    if not partial.is_contiguous() or comm is None or comm.disabled:
+        update = tp.all_reduce(partial)
+        inputs, logits = mlp.routed_prologue(shortcut, None)
+        return update, mlp.experts(inputs, logits)
+
+    # Only RCCL runs on the side stream. Keep expert scratch on the main stream.
+    main = torch.cuda.current_stream()
+    update = torch.empty_like(partial)
+    side.wait_stream(main)
+    comm.all_reduce(partial, update, stream=side)
+    try:
+        inputs, logits = mlp.routed_prologue(shortcut, None)
+        routed = mlp.experts(inputs, logits)
+    finally:
+        main.wait_stream(side)
+    return update, routed
+
+
+def _mixer_routed_fake(
+    partial: torch.Tensor, shortcut: torch.Tensor, name: LayerNameType
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(partial), shortcut.new_empty((shortcut.shape[0], 768))
+
+
+direct_register_custom_op(
+    op_name="ml5_mixer_routed", op_func=_mixer_routed, fake_impl=_mixer_routed_fake
+)
+
+
 class MistralLarge5DecoderLayer(nn.Module):
     """One fused ML5 wide-residual block: mixer (GDP or DSA) + optional FFN/MoE."""
 
@@ -319,6 +372,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         topk_indices_buffer: torch.Tensor | None,
         fuse_wide_ar: bool,
         moe_side_stream: torch.cuda.Stream | None,
+        mixer_stream: torch.cuda.Stream | None,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -371,6 +425,18 @@ class MistralLarge5DecoderLayer(nn.Module):
                 )
 
         mixer_reduce = self.routed_moe_overlap is None and not self.fuse_wide_ar
+        self.mixer_overlap_name: str | None = None
+        if (
+            mixer_stream is not None
+            and mixer_reduce
+            and isinstance(self.mlp, MistralLatentMoE)
+            and self.mlp.pair
+        ):
+            self.mixer_overlap_name = f"{prefix}.mixer_overlap"
+            context = vllm_config.compilation_config.static_forward_context
+            assert self.mixer_overlap_name not in context
+            context[self.mixer_overlap_name] = _MixerOverlap(self.mlp, mixer_stream)
+            mixer_reduce = False
         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
         if spec.is_linear_attention:
             self.self_attn = MistralGDPAttention(
@@ -529,6 +595,15 @@ class MistralLarge5DecoderLayer(nn.Module):
         else:
             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
 
+        early_routed: torch.Tensor | None = None
+        if self.mixer_overlap_name is not None:
+            assert scatter is None and overlap is None
+            shortcut, down = block_input[1]
+            assert shortcut is not None and not isinstance(down, QuantizedActivation)
+            mixer_output, early_routed = torch.ops.vllm.ml5_mixer_routed(
+                mixer_output, shortcut, _encode_layer_name(self.mixer_overlap_name)
+            )
+
         connection = self.attention_wide_residual
         update = (
             maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
@@ -588,7 +663,15 @@ class MistralLarge5DecoderLayer(nn.Module):
                 ffn_input = ffn_result[1]
             connection = self.ffn_wide_residual
             if isinstance(self.mlp, MistralLatentMoE):
-                if overlap is not None:
+                if early_routed is not None:
+                    shared_output = self.mlp.shared_experts(ffn_input)
+                    routed_output, shared_output = torch.ops.vllm.ml5_reduce_pair(
+                        early_routed, shared_output
+                    )
+                    routed_output = self.mlp.routed_epilogue(
+                        routed_output, reduced=True
+                    )
+                elif overlap is not None:
                     shared_output = self.mlp.shared_experts(ffn_input)
                     if scatter is not None:
                         shared_output = maybe_scatter_sublayer(
@@ -731,6 +814,25 @@ class MistralLarge5Model(nn.Module):
                 has_mxfp8=vllm_config.quant_config is not None,
             )
         moe_side_stream = make_routed_moe_stream(vllm_config)
+        mixer_stream = None
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1100
+
+            if (
+                on_gfx1100()
+                and getattr(vllm_config.quant_config, "packed_routed_experts", False)
+                and config.hidden_size == 3072
+                and getattr(config, "moe_latent_size", None) == 768
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and parallel_config.tensor_parallel_size == 4
+                and parallel_config.data_parallel_size == 1
+                and parallel_config.pipeline_parallel_size == 1
+                and parallel_config.prefill_context_parallel_size == 1
+                and not parallel_config.use_ubatching
+                and not parallel_config.enable_expert_parallel
+                and vllm_config.lora_config is None
+            ):
+                mixer_stream = torch.cuda.Stream()
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs),
@@ -742,6 +844,7 @@ class MistralLarge5Model(nn.Module):
                 topk_indices_buffer=self.topk_indices_buffer,
                 fuse_wide_ar=fuse_wide_ar,
                 moe_side_stream=moe_side_stream,
+                mixer_stream=mixer_stream,
                 prefix=prefix,
             ),
             prefix=maybe_prefix(prefix, "layers"),

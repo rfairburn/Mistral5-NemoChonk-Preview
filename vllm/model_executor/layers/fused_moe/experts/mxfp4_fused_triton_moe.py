@@ -268,6 +268,249 @@ def _fused_mxfp4_moe_gemm_kernel(
     )
 
 
+@triton.jit
+def _mxfp4_gemm_subtile(
+    a_ptr,
+    b_ptr,
+    bs_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    row_start,
+    expert_id,
+    pid_n,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    num_valid_tokens,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_be: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bse: tl.constexpr,
+    stride_bsn: tl.constexpr,
+    stride_bsk: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    top_k_div: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    ROWS_0: tl.constexpr,
+    ROWS_1: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+):
+    """The GEMM of `_fused_mxfp4_moe_gemm_kernel` for the first
+    ROWS_0 + ROWS_1 rows of one aligned block.
+
+    ROWS_1 > 0 adds a second dot (dot tiles must be powers of two) that shares
+    the unpacked weights with the first. No `return`: it is called from a branch.
+    """
+    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+
+    HALF_K: tl.constexpr = BLOCK_SIZE_K // 2
+    NUM_SCALES: tl.constexpr = BLOCK_SIZE_K // 32
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    offs_kh = tl.arange(0, HALF_K)
+    offs_ks = tl.arange(0, NUM_SCALES)
+
+    b_base = b_ptr + expert_id * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
+    bs_base = (
+        bs_ptr + expert_id * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
+    )
+
+    rows_0 = row_start + tl.arange(0, ROWS_0).to(tl.int64)
+    token_0 = tl.load(sorted_token_ids_ptr + rows_0).to(tl.int64)
+    mask_0 = token_0 < num_valid_tokens
+    a_ptrs_0 = (
+        a_ptr
+        + (token_0[:, None] // top_k_div) * stride_am
+        + offs_k[None, :] * stride_ak
+    )
+    acc_0 = tl.zeros((ROWS_0, BLOCK_SIZE_N), dtype=tl.float32)
+    if ROWS_1 > 0:
+        rows_1 = row_start + ROWS_0 + tl.arange(0, ROWS_1).to(tl.int64)
+        token_1 = tl.load(sorted_token_ids_ptr + rows_1).to(tl.int64)
+        mask_1 = token_1 < num_valid_tokens
+        a_ptrs_1 = (
+            a_ptr
+            + (token_1[:, None] // top_k_div) * stride_am
+            + offs_k[None, :] * stride_ak
+        )
+        acc_1 = tl.zeros((ROWS_1, BLOCK_SIZE_N), dtype=tl.float32)
+
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        k_off = k * BLOCK_SIZE_K
+        a_0 = tl.load(
+            a_ptrs_0 + k_off * stride_ak,
+            mask=mask_0[:, None] & ((k_off + offs_k[None, :]) < K),
+            other=0.0,
+        )
+        kh = (k_off // 2) + offs_kh
+        packed = tl.load(
+            b_base + kh[None, :] * stride_bk,
+            mask=kh[None, :] < (K // 2),
+            other=0,
+        ).to(tl.int32)
+        ks = (k_off // 32) + offs_ks
+        sc = _e8m0_to_f32(
+            tl.load(
+                bs_base + ks[None, :] * stride_bsk,
+                mask=ks[None, :] < (K // 32),
+                other=127,
+            )
+        )
+        sc_rep = tl.reshape(
+            tl.broadcast_to(sc[:, :, None], (BLOCK_SIZE_N, NUM_SCALES, 16)),
+            (BLOCK_SIZE_N, HALF_K),
+        )
+        w_lo = (_gemv_e2m1_to_f32(packed & 0xF) * sc_rep).to(a_0.dtype)
+        w_hi = (_gemv_e2m1_to_f32(packed >> 4) * sc_rep).to(a_0.dtype)
+        b_nk = tl.reshape(tl.join(w_lo, w_hi), (BLOCK_SIZE_N, BLOCK_SIZE_K))
+        b_kn = tl.trans(b_nk)
+        acc_0 = tl.dot(a_0, b_kn, acc_0)
+        if ROWS_1 > 0:
+            a_1 = tl.load(
+                a_ptrs_1 + k_off * stride_ak,
+                mask=mask_1[:, None] & ((k_off + offs_k[None, :]) < K),
+                other=0.0,
+            )
+            acc_1 = tl.dot(a_1, b_kn, acc_1)
+
+    if MUL_ROUTED_WEIGHT:
+        weight_0 = tl.load(topk_weights_ptr + token_0, mask=mask_0, other=0.0)
+        acc_0 = acc_0 * weight_0[:, None]
+    tl.store(
+        c_ptr + token_0[:, None] * stride_cm + offs_cn[None, :] * stride_cn,
+        acc_0.to(c_ptr.dtype.element_ty),
+        mask=mask_0[:, None] & (offs_cn[None, :] < N),
+    )
+    if ROWS_1 > 0:
+        if MUL_ROUTED_WEIGHT:
+            weight_1 = tl.load(topk_weights_ptr + token_1, mask=mask_1, other=0.0)
+            acc_1 = acc_1 * weight_1[:, None]
+        tl.store(
+            c_ptr + token_1[:, None] * stride_cm + offs_cn[None, :] * stride_cn,
+            acc_1.to(c_ptr.dtype.element_ty),
+            mask=mask_1[:, None] & (offs_cn[None, :] < N),
+        )
+
+
+@triton.jit
+def _fused_mxfp4_moe_gemm_adaptive_kernel(
+    a_ptr,
+    b_ptr,
+    bs_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    EM,
+    num_valid_tokens,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_be: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bse: tl.constexpr,
+    stride_bsn: tl.constexpr,
+    stride_bsk: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    top_k_div: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+):
+    # Aligned expert blocks contain all valid slots before the padding.
+    tl.static_assert(BLOCK_SIZE_M == 64)
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, 64)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * 64 >= num_tokens_post_padded:
+        return
+
+    row_start = pid_m * 64
+    expert_id = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+
+    if expert_id == -1:
+        offs_token = tl.load(
+            sorted_token_ids_ptr + row_start + tl.arange(0, 64).to(tl.int64)
+        ).to(tl.int64)
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        tl.store(
+            c_ptr + offs_token[:, None] * stride_cm + offs_cn[None, :] * stride_cn,
+            tl.zeros((64, BLOCK_SIZE_N), dtype=c_ptr.dtype.element_ty),
+            mask=(offs_token[:, None] < num_valid_tokens) & (offs_cn[None, :] < N),
+        )
+        return
+
+    args = (
+        a_ptr,
+        b_ptr,
+        bs_ptr,
+        c_ptr,
+        topk_weights_ptr,
+        sorted_token_ids_ptr,
+        row_start,
+        expert_id,
+        pid_n,
+        N,
+        K,
+        num_valid_tokens,
+        stride_am,
+        stride_ak,
+        stride_be,
+        stride_bn,
+        stride_bk,
+        stride_bse,
+        stride_bsn,
+        stride_bsk,
+        stride_cm,
+        stride_cn,
+        top_k_div,
+        MUL_ROUTED_WEIGHT,
+    )
+    if tl.load(sorted_token_ids_ptr + row_start + 32) >= num_valid_tokens:
+        if tl.load(sorted_token_ids_ptr + row_start + 16) >= num_valid_tokens:
+            _mxfp4_gemm_subtile(*args, 16, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
+        else:
+            _mxfp4_gemm_subtile(*args, 32, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
+    elif tl.load(sorted_token_ids_ptr + row_start + 48) >= num_valid_tokens:
+        _mxfp4_gemm_subtile(*args, 32, 16, BLOCK_SIZE_N, BLOCK_SIZE_K)
+    else:
+        _mxfp4_gemm_subtile(*args, 64, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
+
+
+# (N, K) per rank of the two projections the adaptive tail was prepared for:
+# TP4 up (4096/4 x 768) and down (768 x 4096/4). Others use the plain kernel.
+_ADAPTIVE_TAIL_SHAPES = frozenset({(1024, 768), (768, 1024)})
+
+
+def _can_use_adaptive_tail(
+    a: torch.Tensor, c: torch.Tensor, N: int, K: int, tile: tuple[int, int, int]
+) -> bool:
+    return (
+        tile == (64, 64, 64)
+        and (N, K) in _ADAPTIVE_TAIL_SHAPES
+        and a.dtype == torch.bfloat16
+        and c.dtype == torch.bfloat16
+    )
+
+
 def invoke_fused_mxfp4_moe_gemv(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -293,7 +536,9 @@ def invoke_fused_mxfp4_moe_gemv(
     c_2d = c.view(num_slots, N)
     a_2d = a.view(-1, K)
 
-    block_k = 256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128
+    block_k = (
+        256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128
+    )
     block_n = 16 if not a_is_expanded and num_tokens == 1 else 8
 
     grid = (num_slots, triton.cdiv(N, block_n))
@@ -343,7 +588,14 @@ def invoke_fused_mxfp4_moe_gemm(
     block_size_m: int = 16,
     block_size_n: int = 64,
     block_size_k: int = 64,
+    adaptive_tail: bool = False,
 ) -> None:
+    """Multiply every routed row by its expert's MXFP4 weights.
+
+    `adaptive_tail` skips 16-row groups of padding. The ids must come from
+    `fused_mxfp4_moe_align(topk_ids, 64, ...)` with
+    `num_valid_tokens == topk_ids.numel()`. Unsupported shapes ignore it.
+    """
     N = b.shape[1]
     K = b.shape[2] * 2
     if b_scale.ndim == 2:
@@ -353,7 +605,12 @@ def invoke_fused_mxfp4_moe_gemm(
     a_2d = a.view(-1, K)
     flat_w = topk_weights.reshape(-1)
     grid = (triton.cdiv(em, block_size_m) * triton.cdiv(N, block_size_n),)
-    _fused_mxfp4_moe_gemm_kernel[grid](
+    kernel = _fused_mxfp4_moe_gemm_kernel
+    if adaptive_tail and _can_use_adaptive_tail(
+        a, c, N, K, (block_size_m, block_size_n, block_size_k)
+    ):
+        kernel = _fused_mxfp4_moe_gemm_adaptive_kernel
+    kernel[grid](
         a_2d,
         b,
         b_scale,
