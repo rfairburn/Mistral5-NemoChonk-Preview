@@ -634,6 +634,15 @@ def fp8_paged_mqa_logits_torch(
 
 
 @triton.jit
+def _rdna_e4m3_to_f16(x):
+    # Align sign and mantissa, then correct the exponent bias (15 - 7).
+    raw = x.to(tl.uint8, bitcast=True).to(tl.uint32)
+    mag = raw & 127
+    bits = ((raw & 128) << 8) | tl.where(mag == 127, 0x7E00, mag << 7)
+    return (bits.to(tl.uint16).to(tl.float16, bitcast=True) * 256.0).to(tl.float16)
+
+
+@triton.jit
 def _fp8_paged_mqa_logits_decode_kernel(
     q_ptr,  # fp8 [B, NEXT_N, H, D]
     kv_val_ptr,  # fp8, block-flat: [num_blocks, block_size*(D+4)]
@@ -660,6 +669,7 @@ def _fp8_paged_mqa_logits_decode_kernel(
     N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
     NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
     CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
+    RDNA_E4M3: tl.constexpr,
 ):
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
@@ -680,6 +690,8 @@ def _fp8_paged_mqa_logits_decode_kernel(
     q = tl.load(
         q_ptr + b * stride_q_b + n * stride_q_n + h[:, None] * stride_q_h + d[None, :]
     )
+    if RDNA_E4M3:
+        q = _rdna_e4m3_to_f16(q)
     w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)  # [H]
 
     kv_col = tl.arange(0, BLOCK_KV)
@@ -707,6 +719,8 @@ def _fp8_paged_mqa_logits_decode_kernel(
 
         # fp8 upcasts exactly; bit-identical on gfx942, ~1e-5 rel on gfx950
         # (accum order), top-k unchanged.
+        if RDNA_E4M3:
+            kv = _rdna_e4m3_to_f16(kv)
         s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
         s = tl.maximum(s, 0.0)
         s = s * w[None, :]
@@ -722,15 +736,25 @@ def rocm_fp8_paged_mqa_logits_triton(
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
     max_model_len: int,
+    *,
+    ml5_rdna: bool = False,
 ) -> torch.Tensor:
     """Triton paged MQA-logits for decode and MTP; matches the torch ref but
     has no host sync, so it is safe to capture under a full CUDA graph."""
     batch_size, next_n, num_heads, head_size = q_fp8.shape
     block_size = kv_cache_fp8.shape[1]
-    BLOCK_KV = 64
+    fp8_dtype = current_platform.fp8_dtype()
+    rdna = (
+        ml5_rdna
+        and (num_heads, head_size, block_size) == (4, 128, 64)
+        and 0 < batch_size * next_n <= 16
+        and max_model_len > 0
+        and q_fp8.dtype == fp8_dtype == torch.float8_e4m3fn
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+    BLOCK_KV = 16 if rdna else 64
     assert block_size % BLOCK_KV == 0
 
-    fp8_dtype = current_platform.fp8_dtype()
     num_blocks = kv_cache_fp8.shape[0]
     kv_flat = kv_cache_fp8.reshape(
         num_blocks, -1
@@ -750,7 +774,10 @@ def rocm_fp8_paged_mqa_logits_triton(
     # constant. All terms are static at launch, so the grid stays CUDA-graph-safe.
     rows = batch_size * next_n
     tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
-    N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
+    if rdna:
+        N_SPLITS = min(192, tiles_cap)
+    else:
+        N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
     _fp8_paged_mqa_logits_decode_kernel[(rows, N_SPLITS)](
         q_fp8,
         kv_val,
@@ -777,8 +804,9 @@ def rocm_fp8_paged_mqa_logits_triton(
         N_SPLITS=N_SPLITS,
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
-        num_warps=4,
-        num_stages=2,
+        RDNA_E4M3=rdna,
+        num_warps=1 if rdna else 4,
+        num_stages=1 if rdna else 2,
     )
     return out_logits
 
@@ -849,6 +877,7 @@ def rocm_fp8_paged_mqa_logits(
     compress_ratio: int = 1,
     cache_layout: str | None = None,
     dcp_world_size: int = 1,
+    ml5_rdna: bool = False,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits using paged KV-cache.
 
@@ -870,6 +899,7 @@ def rocm_fp8_paged_mqa_logits(
             also takes the Triton path.
         dcp_world_size: DCP ranks; with next_n > 1 and DCP the per-row lengths
             are localized per rank, so the call stays on Gluon (see below).
+        ml5_rdna: Enable the one-wave Mistral indexer on gfx1100.
 
     Returns:
         Logits tensor of shape [B * next_n, max_model_len], dtype
@@ -888,7 +918,13 @@ def rocm_fp8_paged_mqa_logits(
     ):
         if block_size % 64 == 0:
             return rocm_fp8_paged_mqa_logits_triton(
-                q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+                ml5_rdna=ml5_rdna,
             )
         # Non 64-aligned page size (not used in prod): eager torch ref.
         return fp8_paged_mqa_logits_torch(
@@ -1720,6 +1756,16 @@ def rocm_aiter_sparse_attn_indexer(
     if resolved_cache_layout is None and _indexer_k_is_c4a_block_flat(compress_ratio):
         resolved_cache_layout = "NORMAL"
 
+    ml5_rdna = False
+    if dcp_world_size == 4 and cp_interleave == 1 and not use_pcp:
+        from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+            MistralIndexerCache,
+        )
+        from vllm.platforms.rocm import on_gfx1100
+
+        cache = forward_context.no_compile_layers.get(k_cache_prefix)
+        ml5_rdna = on_gfx1100() and isinstance(cache, MistralIndexerCache)
+
     if has_prefill:
         prefill_metadata = layer_attn_metadata.prefill
         assert prefill_metadata is not None
@@ -1745,22 +1791,12 @@ def rocm_aiter_sparse_attn_indexer(
         # Under ShardQ the chunks index the shardq_gather_indices tokens. The
         # candidate source and consumers keep their rows in that order too.
         prefill_q, prefill_weights = q_fp8, weights
-        owned_only = False
-        if (
-            dcp_world_size == 4
-            and cp_interleave == 1
-            and not use_pcp
+        # Mistral DCP attention filters out nonlocal IDs before reading KV.
+        owned_only = (
+            ml5_rdna
             and prefill_metadata.shardq_split is None
             and prefill_metadata.shardq_gather_indices is None
-        ):
-            from vllm.models.mistral.mistral_large5.nvidia.indexer import (
-                MistralIndexerCache,
-            )
-            from vllm.platforms.rocm import on_gfx1100
-
-            # Mistral DCP attention filters out nonlocal IDs before reading KV.
-            cache = forward_context.no_compile_layers.get(k_cache_prefix)
-            owned_only = on_gfx1100() and isinstance(cache, MistralIndexerCache)
+        )
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
         for chunk in prefill_metadata.chunks:
@@ -1942,6 +1978,7 @@ def rocm_aiter_sparse_attn_indexer(
             compress_ratio=compress_ratio,
             cache_layout=cache_layout,
             dcp_world_size=dcp_world_size,
+            ml5_rdna=ml5_rdna,
         )
 
         if candidate_blocks is not None:
