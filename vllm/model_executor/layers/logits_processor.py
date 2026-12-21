@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -21,9 +22,23 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
 
 logger = init_logger(__name__)
+
+
+@triton.jit(do_not_specialize=["m"])
+def _ml5_fp32_head(x, weight, out, m):
+    rows = tl.arange(0, 16)
+    cols = tl.program_id(0) * 16 + tl.arange(0, 16)
+    acc = tl.full((16, 16), 0, tl.float32)
+    for start in tl.range(0, 3072, 128, num_stages=1):
+        k = start + tl.arange(0, 128)
+        a = tl.load(x + rows[:, None] * 3072 + k[None, :], rows[:, None] < m, 0.0)
+        w = tl.load(weight + cols[:, None] * 3136 + k[None, :])
+        acc = tl.dot(a, tl.trans(w), acc)
+    tl.store(out + rows[:, None] * 65536 + cols[None, :], acc, rows[:, None] < m)
 
 
 @cache
@@ -94,6 +109,17 @@ class LogitsProcessor(PluggableLayer):
         # required for RL training-inference consistency.
         model_config = get_current_vllm_config().model_config
         self.head_dtype = model_config.head_dtype if model_config is not None else None
+        self._use_ml5_head = False
+        if current_platform.is_rocm() and self.head_dtype == torch.float32:
+            from vllm.platforms.rocm import on_gfx1100
+
+            text = getattr(model_config, "hf_text_config", None)
+            self._use_ml5_head = (
+                getattr(text, "model_type", None)
+                in ("mistral_large5", "mistral_large5_mtp")
+                and on_gfx1100()
+                and not envs.VLLM_BATCH_INVARIANT
+            )
 
     def forward(
         self,
@@ -171,7 +197,23 @@ class LogitsProcessor(PluggableLayer):
             # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
             # other platforms fall back to the cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
+            m = flat.shape[0]
+            if (
+                self._use_ml5_head
+                and 0 < m <= 16
+                and flat.shape[1] == 3072
+                and lm_head.weight.shape == (65536, 3072)
+                and flat.dtype == lm_head.weight.dtype == torch.bfloat16
+                and flat.device == lm_head.weight.device
+                and flat.is_contiguous()
+                and lm_head.weight.stride() == (3136, 1)
+            ):
+                logits = flat.new_empty((m, 65536), dtype=torch.float32)
+                _ml5_fp32_head[(4096,)](
+                    flat, lm_head.weight, logits, m, num_warps=1, num_stages=1
+                )
+            else:
+                logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)
             return logits.reshape(*hidden_states.shape[:-1], -1)
