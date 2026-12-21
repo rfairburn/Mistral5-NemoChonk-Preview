@@ -315,6 +315,7 @@ class MistralLatentMoE(nn.Module):
         reduce_results: bool = True,
         has_shortcut: bool = True,
         uses_wide_residual: bool = True,
+        replicate_shared: bool = False,
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
@@ -408,6 +409,7 @@ class MistralLatentMoE(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results and not self.pair,
+            replicate=replicate_shared,
         )
         if self.pair:
             assert self.experts.moe_config.skip_final_all_reduce
@@ -480,7 +482,12 @@ class MistralLatentMoE(nn.Module):
         if self.pair:
             assert scatter is None and gather_routed is None
             shared_output = self.shared_experts(ffn_input)
-            routed_output, shared_output = torch.ops.vllm.ml5_reduce_pair(routed_output, shared_output)
+            if self.shared_experts.w2.tp_size == 1:
+                routed_output = tensor_model_parallel_all_reduce(routed_output)
+            else:
+                routed_output, shared_output = torch.ops.vllm.ml5_reduce_pair(
+                    routed_output, shared_output
+                )
         if scatter is not None:
             routed_output = scatter(routed_output)
         routed_output = self.routed_expert_norm(routed_output)

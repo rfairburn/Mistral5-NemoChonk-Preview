@@ -83,6 +83,13 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
         if weight.element_size() >= 2:
             # F.linear requires x and weight share a dtype; .to() is a no-op when
             # they already match (e.g. both BF16).
+            if (
+                getattr(layer, "_rocm_skinny_gemm", False)
+                and x.is_cuda
+                and x.dtype == weight.dtype == torch.bfloat16
+                and bias is None
+            ):
+                return torch.ops.vllm.rocm_unquantized_gemm(x, weight, bias)
             output = torch.nn.functional.linear(x, weight.to(x.dtype), bias)
             return output.to(x.dtype)
 

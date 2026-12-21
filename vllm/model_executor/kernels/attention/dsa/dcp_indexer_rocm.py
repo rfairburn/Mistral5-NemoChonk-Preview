@@ -114,13 +114,51 @@ def _decode_selected_candidates(
     tl.store(Output + row * OS + col * OCOL, ids, col < Width)
 
 
-def row_sharded_merge(packed: torch.Tensor, out: torch.Tensor, comm) -> None:
+@triton.jit
+def _selected_cutoff(keys, bounds, K: tl.constexpr):
+    row = tl.program_id(0)
+    selected = tl.load(keys + row * K + tl.arange(0, K))
+    cutoff = tl.min(selected, axis=0)
+    tl.store(bounds + 2 * row, cutoff)
+    tl.store(bounds + 2 * row + 1, tl.sum((selected == cutoff).to(tl.int32), 0))
+
+
+@triton.jit
+def _select_owned(packed, bounds, out, K: tl.constexpr):
+    row = tl.program_id(0)
+    pos = tl.arange(0, K)
+    keys = tl.load(packed + row * K + pos)
+    cutoff = tl.load(bounds + 2 * row)
+    count = tl.load(bounds + 2 * row + 1)
+    # Valid packed keys include the global ID, so only one rank can own a tie.
+    above = (keys > cutoff).to(tl.int32)
+    equal = (keys == cutoff) & (keys != -9223372036854775808)
+    # Keep the large-row topk order: strict winners, then cutoff copies.
+    first = tl.cumsum(above, axis=0)
+    ties = tl.cumsum(equal.to(tl.int32), axis=0)
+    slot = tl.where(above != 0, first, tl.sum(above, 0) + ties) - 1
+    keep = (above != 0) | (equal & (ties <= count))
+    tl.store(out + row * K + slot, (~keys).to(tl.int32), keep)
+
+
+def row_sharded_merge(
+    packed: torch.Tensor, out: torch.Tensor, comm, *, owned_only: bool = False
+) -> None:
     rows, k = packed.shape
     local = rows // 4
     exchange = torch.empty_like(packed)
     splits = [local] * 4
     comm.all_to_all_single(exchange, packed, splits, splits)
     candidates = exchange.view(4, local, k).transpose(0, 1).reshape(local, 4 * k)
+    if owned_only:
+        keys = candidates.topk(k, dim=-1, sorted=False).values
+        cutoff = packed.new_empty((local, 2))
+        bounds = packed.new_empty((rows, 2))
+        _selected_cutoff[(local,)](keys, cutoff, k, num_warps=8)
+        comm.all_gather(bounds, cutoff)
+        out.fill_(-1)
+        _select_owned[(rows,)](packed, bounds, out, k, num_warps=8)
+        return
     selected = torch.empty((local, k), device=out.device, dtype=out.dtype)
     select_dcp_candidates(candidates, selected)
     comm.all_gather(out, selected)

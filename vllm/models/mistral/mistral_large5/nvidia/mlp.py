@@ -81,6 +81,7 @@ class ClampedReLU2FeedForward(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str,
         reduce_results: bool = True,
+        replicate: bool = False,
     ) -> None:
         super().__init__()
         self.clamp_scale = clamp_scale
@@ -90,6 +91,7 @@ class ClampedReLU2FeedForward(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.w1",
+            disable_tp=replicate,
         )
         self.w2 = RowParallelLinear(
             intermediate_size,
@@ -98,6 +100,7 @@ class ClampedReLU2FeedForward(nn.Module):
             reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.w2",
+            disable_tp=replicate,
         )
 
     def forward(

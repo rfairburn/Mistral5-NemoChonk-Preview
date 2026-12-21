@@ -1745,6 +1745,22 @@ def rocm_aiter_sparse_attn_indexer(
         # Under ShardQ the chunks index the shardq_gather_indices tokens. The
         # candidate source and consumers keep their rows in that order too.
         prefill_q, prefill_weights = q_fp8, weights
+        owned_only = False
+        if (
+            dcp_world_size == 4
+            and cp_interleave == 1
+            and not use_pcp
+            and prefill_metadata.shardq_split is None
+            and prefill_metadata.shardq_gather_indices is None
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+                MistralIndexerCache,
+            )
+            from vllm.platforms.rocm import on_gfx1100
+
+            # Mistral DCP attention filters out nonlocal IDs before reading KV.
+            cache = forward_context.no_compile_layers.get(k_cache_prefix)
+            owned_only = on_gfx1100() and isinstance(cache, MistralIndexerCache)
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
         for chunk in prefill_metadata.chunks:
@@ -1783,6 +1799,7 @@ def rocm_aiter_sparse_attn_indexer(
                         dcp_rank,
                         dcp_world_size,
                         cp_interleave,
+                        owned_only=owned_only,
                     )
                     continue
             k_fp8 = k_fp8_full[:local_length]
@@ -1882,6 +1899,7 @@ def rocm_aiter_sparse_attn_indexer(
                     dcp_world_size,
                     cp_interleave,
                     chunk.cu_seqlen_ks,
+                    owned_only=owned_only,
                 )
 
         exchange_shardq_topk(

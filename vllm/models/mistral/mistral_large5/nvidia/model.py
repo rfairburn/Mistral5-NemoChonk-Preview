@@ -24,6 +24,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -345,6 +346,46 @@ def _mixer_routed(
     return update, routed
 
 
+def _byrow(
+    routed: torch.Tensor, x: torch.Tensor, name: LayerNameType
+) -> tuple[torch.Tensor, torch.Tensor]:
+    entry = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    shared = entry.mlp.shared_experts
+    tp = get_tp_group()
+    rank = tp.rank_in_group
+    comm = getattr(tp.device_communicator, "pynccl_comm", None)
+    m = x.size(0)
+    w1 = shared.w1.weight
+    w2 = shared.w2.weight
+    assert w1.shape == (4096, 3072) and w2.shape == (3072, 4096)
+    assert x.dtype == w1.dtype == w2.dtype == torch.bfloat16
+    if m >= 1024 and m % 4 == 0 and comm is not None and not comm.disabled:
+        partial = shared(x.chunk(4)[rank])
+        assert partial.is_contiguous()
+        a = tp.all_reduce(routed)
+        b = torch.empty_like(x, memory_format=torch.contiguous_format)
+        comm.all_gather(b, partial)
+        return a, b
+    # Small and uneven batches keep the original TP partition and reductions.
+    gemm = torch.ops.vllm.rocm_unquantized_gemm
+    h = gemm(x, w1.chunk(4)[rank], None)
+    h = torch.ops.vllm.mistral_large5_clamped_relu2(h, shared.clamp_scale)
+    y = gemm(h, w2.chunk(4, dim=1)[rank], None)
+    if comm is None or comm.disabled:
+        return tp.all_reduce(routed), tp.all_reduce(y)
+    return torch.ops.vllm.ml5_reduce_pair(routed, y)
+
+
+def _byrow_fake(
+    routed: torch.Tensor, x: torch.Tensor, name: LayerNameType
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(routed), torch.empty_like(x)
+
+
+direct_register_custom_op(op_name="ml5_byrow", op_func=_byrow, fake_impl=_byrow_fake)
+
+
 def _mixer_routed_fake(
     partial: torch.Tensor, shortcut: torch.Tensor, name: LayerNameType
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -390,17 +431,27 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.post_attention_layernorm: RMSNorm | None = None
         self.ffn_wide_residual: WideResidualConnection | None = None
         self.mlp: MistralLatentMoE | ClampedReLU2FeedForward | None = None
+        self.token_shared = False
         if spec.has_ffn:
             self.post_attention_layernorm = RMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps
             )
             self.ffn_wide_residual = WideResidualConnection(num_streams, max_forget)
             if spec.is_moe:
+                self.token_shared = (
+                    mixer_stream is not None
+                    and moe_side_stream is None
+                    and not self.fuse_wide_ar
+                    and vllm_config.parallel_config.decode_context_parallel_size == 4
+                    and config.moe_intermediate_size * config.n_shared_experts == 4096
+                    and envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD
+                )
                 self.mlp = MistralLatentMoE(
                     vllm_config=vllm_config,
                     config=config,
                     prefix=f"{prefix}.mlp",
                     reduce_results=not self.fuse_wide_ar,
+                    replicate_shared=self.token_shared,
                 )
                 if moe_side_stream is not None:
                     self.routed_moe_overlap = RoutedMoEOverlap.register(
@@ -664,10 +715,18 @@ class MistralLarge5DecoderLayer(nn.Module):
             connection = self.ffn_wide_residual
             if isinstance(self.mlp, MistralLatentMoE):
                 if early_routed is not None:
-                    shared_output = self.mlp.shared_experts(ffn_input)
-                    routed_output, shared_output = torch.ops.vllm.ml5_reduce_pair(
-                        early_routed, shared_output
-                    )
+                    if self.token_shared:
+                        assert self.mixer_overlap_name is not None
+                        routed_output, shared_output = torch.ops.vllm.ml5_byrow(
+                            early_routed,
+                            ffn_input,
+                            _encode_layer_name(self.mixer_overlap_name),
+                        )
+                    else:
+                        shared_output = self.mlp.shared_experts(ffn_input)
+                        routed_output, shared_output = torch.ops.vllm.ml5_reduce_pair(
+                            early_routed, shared_output
+                        )
                     routed_output = self.mlp.routed_epilogue(
                         routed_output, reduced=True
                     )
@@ -993,6 +1052,19 @@ def _linear_precision_sets_for_module(
                 bf16_linears.update(expanded)
             elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
                 mxfp8_linears.update(expanded)
+                if current_platform.is_rocm():
+                    from vllm.platforms.rocm import on_gfx1100
+
+                    if on_gfx1100() and module.weight.shape in (
+                        (3072, 384),
+                        (768, 3072),
+                        (3072, 768),
+                        (1024, 3072),
+                        (3072, 1024),
+                        (1536, 3072),
+                        (512, 3072),
+                    ):
+                        module._rocm_skinny_gemm = True
         elif isinstance(module, RoutedExperts) and isinstance(
             getattr(module, "quant_method", None),
             ML5_MXFP4_MOE_METHODS,

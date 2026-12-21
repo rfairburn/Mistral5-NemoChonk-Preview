@@ -151,6 +151,7 @@ def _merge_dcp_topk_global(
     logits_dtype: torch.dtype = torch.float32,
     num_positions: int | None = None,
     direct_max_rows: int = 0,
+    owned_only: bool = False,
 ) -> None:
     """Merge each DCP rank's local top-K into the global top-K.
 
@@ -162,7 +163,8 @@ def _merge_dcp_topk_global(
     but it ships `dcp_world_size * topk_tokens` candidates instead of the whole
     score row. Overwrites `topk_indices` with global token ids (`-1` for
     padding); the attention backend localizes them back to physical slots per
-    rank.
+    rank. With owned_only the ROCm row-sharded merge may omit nonlocal IDs
+    when the consumer only reads the entries owned by its rank.
     The selector keys only the score bits that `logits_dtype` (the dtype the
     MQA logits were computed in, before the FP32 upcast) carries and the id
     bits that positions below `num_positions` use.
@@ -208,10 +210,11 @@ def _merge_dcp_topk_global(
                         packed, (0, 0, 0, pad), value=torch.iinfo(torch.int64).min
                     )
                     out = topk_indices.new_empty(packed.shape)
-                    row_sharded_merge(packed, out, comm)
-                    topk_indices.copy_(out[:-pad])
                 else:
-                    row_sharded_merge(packed, topk_indices, comm)
+                    out = topk_indices
+                row_sharded_merge(packed, out, comm, owned_only=owned_only)
+                if pad:
+                    topk_indices.copy_(out[:-pad])
                 return
         gathered = get_dcp_group().all_gather(packed, dim=1)
         select_dcp_candidates(gathered, topk_indices)
