@@ -183,17 +183,35 @@ def _merge_dcp_topk_global(
         packed = pack_dcp_candidates(
             logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
         )
-        if (dcp_world_size == 4 and topk_tokens == 2048
-                and packed.shape[0] >= 512 and packed.shape[0] % 4 == 0
-                and packed.is_contiguous() and topk_indices.is_contiguous()):
-            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import row_sharded_merge
+        if (
+            dcp_world_size == 4
+            and topk_tokens == 2048
+            and packed.shape[0] >= 256
+            and packed.is_contiguous()
+            and topk_indices.is_contiguous()
+        ):
+            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+                row_sharded_merge,
+            )
 
             comm = get_dcp_group().device_communicator.pynccl_comm
             if comm is not None and not comm.disabled:
                 if not hasattr(row_sharded_merge, "verified"):
-                    print("Round4 row-sharded DCP", dcp_rank, packed.shape[0], flush=True)
+                    print(
+                        "Round4 row-sharded DCP", dcp_rank, packed.shape[0], flush=True
+                    )
                     row_sharded_merge.verified = True
-                row_sharded_merge(packed, topk_indices, comm)
+                # Only the exchange needs equal row counts on the four ranks.
+                pad = -packed.shape[0] % 4
+                if pad:
+                    packed = torch.nn.functional.pad(
+                        packed, (0, 0, 0, pad), value=torch.iinfo(torch.int64).min
+                    )
+                    out = topk_indices.new_empty(packed.shape)
+                    row_sharded_merge(packed, out, comm)
+                    topk_indices.copy_(out[:-pad])
+                else:
+                    row_sharded_merge(packed, topk_indices, comm)
                 return
         gathered = get_dcp_group().all_gather(packed, dim=1)
         select_dcp_candidates(gathered, topk_indices)
