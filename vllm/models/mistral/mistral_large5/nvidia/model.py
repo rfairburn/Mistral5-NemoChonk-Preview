@@ -346,6 +346,15 @@ def _mixer_routed(
     return update, routed
 
 
+def _shared_tp(
+    x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, rank: int, clamp_scale: float
+) -> torch.Tensor:
+    gemm = torch.ops.vllm.rocm_unquantized_gemm
+    h = gemm(x, w1.chunk(4)[rank], None)
+    h = torch.ops.vllm.mistral_large5_clamped_relu2(h, clamp_scale)
+    return gemm(h, w2.chunk(4, dim=1)[rank], None)
+
+
 def _byrow(
     routed: torch.Tensor, x: torch.Tensor, name: LayerNameType
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -360,7 +369,9 @@ def _byrow(
     w2 = shared.w2.weight
     assert w1.shape == (4096, 3072) and w2.shape == (3072, 4096)
     assert x.dtype == w1.dtype == w2.dtype == torch.bfloat16
-    if m >= 1024 and m % 4 == 0 and comm is not None and not comm.disabled:
+    by_row = m >= 1024 and m % 4 == 0
+    decode = m in (4, 8, 12, 16) and routed.is_contiguous()
+    if (by_row or decode) and comm is not None and not comm.disabled:
         from vllm.distributed.device_communicators.cuda_communicator import (
             CudaCommunicator,
         )
@@ -386,21 +397,23 @@ def _byrow(
             side.wait_stream(main)
             comm.all_reduce(src, a, stream=side)
             try:
-                partial = shared(x.chunk(4)[rank])
+                if decode:
+                    partial = _shared_tp(x, w1, w2, rank, shared.clamp_scale)
+                else:
+                    partial = shared(x.chunk(4)[rank])
             finally:
                 main.wait_stream(side)
-        else:
+            if decode:
+                return a, tp.all_reduce(partial)
+        elif by_row:
             partial = shared(x.chunk(4)[rank])
             a = tp.all_reduce(routed)
-        assert partial.is_contiguous()
-        b = torch.empty_like(x, memory_format=torch.contiguous_format)
-        comm.all_gather(b, partial)
-        return a, b
-    # Small and uneven batches keep the original TP partition and reductions.
-    gemm = torch.ops.vllm.rocm_unquantized_gemm
-    h = gemm(x, w1.chunk(4)[rank], None)
-    h = torch.ops.vllm.mistral_large5_clamped_relu2(h, shared.clamp_scale)
-    y = gemm(h, w2.chunk(4, dim=1)[rank], None)
+        if by_row:
+            assert partial.is_contiguous()
+            b = torch.empty_like(x, memory_format=torch.contiguous_format)
+            comm.all_gather(b, partial)
+            return a, b
+    y = _shared_tp(x, w1, w2, rank, shared.clamp_scale)
     if comm is None or comm.disabled:
         return tp.all_reduce(routed), tp.all_reduce(y)
     return torch.ops.vllm.ml5_reduce_pair(routed, y)

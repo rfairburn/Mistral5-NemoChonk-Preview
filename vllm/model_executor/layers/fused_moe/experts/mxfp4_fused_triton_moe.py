@@ -10,6 +10,7 @@ and CUDA) and is CUDA/HIP-graph safe (no host synchronization).
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -42,6 +43,19 @@ def _gemv_e2m1_to_f32(code):
 
 
 @triton.jit
+def _unpack_pair(raw, HALF: tl.constexpr):
+    if HALF:
+        # Put both E2M1 nibbles in FP16 lanes, biased by -14.
+        # Magnitude 1 uses an FP16 subnormal before rescaling.
+        spread = (raw | (raw << 12)).to(tl.uint32)
+        bits = ((spread << 9) & 0x0E000E00) | ((spread << 12) & 0x80008000)
+        lo = bits.to(tl.uint16).to(tl.float16, bitcast=True)
+        hi = (bits >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        return (lo * 16384.0).to(tl.float32), (hi * 16384.0).to(tl.float32)
+    return _gemv_e2m1_to_f32(raw & 15), _gemv_e2m1_to_f32(raw >> 4)
+
+
+@triton.jit
 def _match_expert_slots(ids, partners, slots, BLOCK: tl.constexpr):
     slot = tl.program_id(0)
     expert = tl.load(ids + slot)
@@ -54,7 +68,9 @@ def _match_expert_slots(ids, partners, slots, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _w1_tile(a, b, scales, c, slot, other, expert, col, PAIR: tl.constexpr):
+def _w1_tile(
+    a, b, scales, c, slot, other, expert, col, PAIR: tl.constexpr, HALF: tl.constexpr
+):
     wp = b + expert * 393216 + col[:, None] * 384
     sp = scales + expert * 24576 + col[:, None] * 24
     acc = tl.zeros((8,), tl.float32)
@@ -69,8 +85,9 @@ def _w1_tile(a, b, scales, c, slot, other, expert, col, PAIR: tl.constexpr):
         raw = tl.load(wp + k // 2 + tl.arange(0, 64)[None, :]).to(tl.int32)
         sc = _e8m0_to_f32(tl.load(sp + k // 32 + tl.arange(0, 4)[None, :]))
         f = tl.reshape(tl.broadcast_to(sc[:, :, None], (8, 4, 16)), (8, 64))
-        lo = _gemv_e2m1_to_f32(raw & 15) * f
-        hi = _gemv_e2m1_to_f32(raw >> 4) * f
+        lo, hi = _unpack_pair(raw, HALF)
+        lo *= f
+        hi *= f
         acc += tl.sum(lo * xl[None, :] + hi * xh[None, :], 1)
         if PAIR:
             acc2 += tl.sum(lo * zl[None, :] + hi * zh[None, :], 1)
@@ -80,7 +97,7 @@ def _w1_tile(a, b, scales, c, slot, other, expert, col, PAIR: tl.constexpr):
 
 
 @triton.jit
-def _paired_w1(a, b, scales, c, ids, partners, slots):
+def _paired_w1(a, b, scales, c, ids, partners, slots, HALF: tl.constexpr):
     slot = tl.program_id(1)
     other = tl.load(partners + slot)
     if other < 0:
@@ -90,9 +107,9 @@ def _paired_w1(a, b, scales, c, ids, partners, slots):
     if expert < 0:
         tl.store(c + slot * 1024 + col, tl.zeros((8,), tl.bfloat16))
     elif other < slots:
-        _w1_tile(a, b, scales, c, slot, other, expert, col, True)
+        _w1_tile(a, b, scales, c, slot, other, expert, col, True, HALF)
     else:
-        _w1_tile(a, b, scales, c, slot, other, expert, col, False)
+        _w1_tile(a, b, scales, c, slot, other, expert, col, False, HALF)
 
 
 @triton.jit
@@ -122,6 +139,7 @@ def _fused_mxfp4_moe_gemv_kernel(
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    HALF: tl.constexpr,
 ):
     slot = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -183,8 +201,9 @@ def _fused_mxfp4_moe_gemv_kernel(
             (BLOCK_N, HALF_K),
         )
 
-        w_lo = _gemv_e2m1_to_f32(packed & 0xF) * sc_rep
-        w_hi = _gemv_e2m1_to_f32(packed >> 4) * sc_rep
+        w_lo, w_hi = _unpack_pair(packed, HALF)
+        w_lo *= sc_rep
+        w_hi *= sc_rep
 
         acc += tl.sum(w_lo * a_lo[None, :] + w_hi * a_hi[None, :], axis=1)
 
@@ -601,6 +620,7 @@ def _sparse_w2(
     index_ptr,
     count_ptr,
     out_ptr,
+    HALF: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -624,8 +644,9 @@ def _sparse_w2(
             hi = (raw & -65536).to(tl.float32, bitcast=True)
             code = tl.load(weights + idx[:, None] * 768).to(tl.int32)
             scale = _e8m0_to_f32(tl.load(scales + (idx[:, None] // 16) * 768))
-            w_lo = _gemv_e2m1_to_f32(code & 15) * scale
-            w_hi = _gemv_e2m1_to_f32(code >> 4) * scale
+            w_lo, w_hi = _unpack_pair(code, HALF)
+            w_lo *= scale
+            w_hi *= scale
             acc += tl.sum(w_lo * lo[:, None] + w_hi * hi[:, None], axis=0)
         acc *= tl.load(router_ptr + slot).to(tl.float32)
     tl.store(out_ptr + slot * 768 + cols, acc.to(tl.bfloat16))
@@ -655,6 +676,17 @@ def invoke_fused_mxfp4_moe_gemv(
     flat_w = topk_weights.reshape(-1)
     c_2d = c.view(num_slots, N)
     a_2d = a.view(-1, K)
+
+    gfx1100 = False
+    if torch.version.hip and num_tokens <= 16 and top_k == 10:
+        from vllm.platforms.rocm import on_gfx1100
+
+        gfx1100 = on_gfx1100()
+    half = (
+        gfx1100
+        and not envs.VLLM_BATCH_INVARIANT
+        and flat_ids.dtype in (torch.int32, torch.int64)
+    )
 
     if (
         a_is_expanded
@@ -688,40 +720,38 @@ def invoke_fused_mxfp4_moe_gemv(
             index,
             counts,
             c_2d,
+            half,
             64,
             bk,
             num_warps=bk // 8,
         )
         return
 
-    if (
-        not a_is_expanded
+    w1 = (
+        gfx1100
+        and not a_is_expanded
         and not mul_routed_weight
         and expert_map is None
         and top_k == 10
-        and 6 <= num_tokens <= 16
         and b.shape == (512, 1024, 384)
         and b_scale.shape == (512, 1024, 24)
         and b.dtype == b_scale.dtype == torch.uint8
         and a_2d.dtype == c_2d.dtype == torch.bfloat16
         and all(t.is_contiguous() for t in (a_2d, b, b_scale, c_2d, flat_ids))
-        and torch.version.hip
-    ):
-        from vllm.platforms.rocm import on_gfx1100
-
-        if on_gfx1100():
-            partners = flat_ids.new_empty((num_slots,), dtype=torch.int32)
-            _match_expert_slots[(num_slots,)](
-                flat_ids,
-                partners,
-                num_slots,
-                triton.next_power_of_2(num_slots),
-                num_warps=1,
-            )
-            _paired_w1[(128, num_slots)](
-                a_2d, b, b_scale, c_2d, flat_ids, partners, num_slots, num_warps=1
-            )
-            return
+    )
+    if w1 and num_tokens >= 6:
+        partners = flat_ids.new_empty((num_slots,), dtype=torch.int32)
+        _match_expert_slots[(num_slots,)](
+            flat_ids,
+            partners,
+            num_slots,
+            triton.next_power_of_2(num_slots),
+            num_warps=1,
+        )
+        _paired_w1[(128, num_slots)](
+            a_2d, b, b_scale, c_2d, flat_ids, partners, num_slots, half, num_warps=1
+        )
+        return
 
     block_k = (
         256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128
@@ -755,6 +785,7 @@ def invoke_fused_mxfp4_moe_gemv(
         HAS_EXPERT_MAP=expert_map is not None,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        HALF=half and w1,
         num_warps=1,
     )
 
