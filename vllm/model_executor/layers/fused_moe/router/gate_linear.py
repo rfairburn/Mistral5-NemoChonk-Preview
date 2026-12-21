@@ -17,13 +17,58 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
 
+@triton.jit
+def _ml5_decode_router(
+    x,
+    weight,
+    out,
+    M: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    rows = tl.program_id(1) * 4 + tl.arange(0, 4)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    acc = tl.full((4, BN), 0.0, tl.float32)
+    # Keep the full K reduction in one wave, in input order.
+    for start in tl.range(0, 3072, BK, num_stages=2):
+        k = start + tl.arange(0, BK)
+        a = tl.load(x + (rows % M)[:, None] * 3072 + k[None, :])
+        b = tl.load(weight + cols[None, :] * 3104 + k[:, None])
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+    tl.store(out + rows[:, None] * 512 + cols[None, :], acc, mask=rows[:, None] < M)
+
+
 def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if x.shape[0] < 512:
+        if (
+            1 <= x.shape[0] <= 16
+            and x.ndim == 2
+            and x.shape[1] == 3072
+            and x.is_contiguous()
+            and weight.shape == (512, 3072)
+            and weight.stride() == (3104, 1)
+            and x.dtype == weight.dtype == torch.float32
+            and x.is_cuda
+            and x.device == weight.device
+            and torch.version.hip
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            from vllm.platforms.rocm import on_gfx1100
+
+            if on_gfx1100():
+                m = x.shape[0]
+                bn, bk = (8, 64) if m <= 4 else (16, 32)
+                out = x.new_empty((m, 512))
+                _ml5_decode_router[(512 // bn, triton.cdiv(m, 4))](
+                    x, weight, out, m, bn, bk, num_warps=1, num_stages=2
+                )
+                return out
         return torch.nn.functional.linear(x, weight)
     import ctypes as c
     if not hasattr(_router_mm, "fn"):
