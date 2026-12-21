@@ -269,6 +269,14 @@ def _fused_mxfp4_moe_gemm_kernel(
 
 
 @triton.jit
+def _scaled_bits(code, exp):
+    mag = code & 7
+    bias = (exp - 1) << 7
+    normal = tl.where(mag > 1, bias + (mag << 6), mag * bias)
+    return (normal | ((code & 8) << 12)).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
 def _mxfp4_gemm_subtile(
     a_ptr,
     b_ptr,
@@ -319,6 +327,14 @@ def _mxfp4_gemm_subtile(
         bs_ptr + expert_id * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
     )
 
+    scale_idx = tl.arange(0, 32)
+    all_scales = tl.load(
+        bs_base + scale_idx[None, :] * stride_bsk,
+        mask=scale_idx[None, :] < K // 32,
+        other=127,
+    ).to(tl.int32)
+    normal = tl.max(tl.abs(all_scales - 127)) <= 125
+
     rows_0 = row_start + tl.arange(0, ROWS_0).to(tl.int64)
     token_0 = tl.load(sorted_token_ids_ptr + rows_0).to(tl.int64)
     mask_0 = token_0 < num_valid_tokens
@@ -353,19 +369,18 @@ def _mxfp4_gemm_subtile(
             other=0,
         ).to(tl.int32)
         ks = (k_off // 32) + offs_ks
-        sc = _e8m0_to_f32(
-            tl.load(
-                bs_base + ks[None, :] * stride_bsk,
-                mask=ks[None, :] < (K // 32),
-                other=127,
-            )
-        )
-        sc_rep = tl.reshape(
-            tl.broadcast_to(sc[:, :, None], (BLOCK_SIZE_N, NUM_SCALES, 16)),
+        scales = tl.load(bs_base + ks[None, :] * stride_bsk).to(tl.int32)
+        exp = tl.reshape(
+            tl.broadcast_to(scales[:, :, None], (BLOCK_SIZE_N, NUM_SCALES, 16)),
             (BLOCK_SIZE_N, HALF_K),
         )
-        w_lo = (_gemv_e2m1_to_f32(packed & 0xF) * sc_rep).to(a_0.dtype)
-        w_hi = (_gemv_e2m1_to_f32(packed >> 4) * sc_rep).to(a_0.dtype)
+        if normal:
+            w_lo = _scaled_bits(packed & 15, exp)
+            w_hi = _scaled_bits(packed >> 4, exp)
+        else:
+            scale = _e8m0_to_f32(exp)
+            w_lo = (_gemv_e2m1_to_f32(packed & 15) * scale).to(tl.bfloat16)
+            w_hi = (_gemv_e2m1_to_f32(packed >> 4) * scale).to(tl.bfloat16)
         b_nk = tl.reshape(tl.join(w_lo, w_hi), (BLOCK_SIZE_N, BLOCK_SIZE_K))
         b_kn = tl.trans(b_nk)
         acc_0 = tl.dot(a_0, b_kn, acc_0)
@@ -511,6 +526,57 @@ def _can_use_adaptive_tail(
     )
 
 
+@triton.jit
+def _compact_pairs(a_ptr, index_ptr, count_ptr):
+    slot = tl.program_id(0)
+    pair = tl.arange(0, 512)
+    bits = tl.load(a_ptr + slot * 512 + pair)
+    active = (bits & 0x7FFF7FFF) != 0
+    pos = tl.cumsum(active.to(tl.int32), 0)
+    tl.store(index_ptr + slot * 512 + pos - 1, pair, active)
+    tl.store(count_ptr + slot, tl.sum(active.to(tl.int32), 0))
+
+
+@triton.jit
+def _sparse_w2(
+    a_ptr,
+    b_ptr,
+    scale_ptr,
+    ids_ptr,
+    router_ptr,
+    index_ptr,
+    count_ptr,
+    out_ptr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    slot = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    expert = tl.load(ids_ptr + slot).to(tl.int32)
+    acc = tl.zeros((BLOCK_N,), tl.float32)
+    if expert >= 0:
+        weights = b_ptr + expert * 393216 + cols[None, :]
+        scales = scale_ptr + expert * 24576 + cols[None, :]
+        # Do not skip zero times a non-finite dequantized weight.
+        exps = tl.load(scales + tl.arange(0, 32)[:, None] * 768)
+        dense = tl.max(exps.to(tl.int32)) > 252
+        count = tl.where(dense, 512, tl.load(count_ptr + slot))
+        for t in range(0, count, BLOCK_K):
+            p = t + tl.arange(0, BLOCK_K)
+            idx = tl.load(index_ptr + slot * 512 + p, (p < count) & ~dense, 0)
+            idx = tl.where(dense, p, idx)
+            raw = tl.load(a_ptr + slot * 512 + idx, p < count, 0)
+            lo = (raw << 16).to(tl.float32, bitcast=True)
+            hi = (raw & -65536).to(tl.float32, bitcast=True)
+            code = tl.load(weights + idx[:, None] * 768).to(tl.int32)
+            scale = _e8m0_to_f32(tl.load(scales + (idx[:, None] // 16) * 768))
+            w_lo = _gemv_e2m1_to_f32(code & 15) * scale
+            w_hi = _gemv_e2m1_to_f32(code >> 4) * scale
+            acc += tl.sum(w_lo * lo[:, None] + w_hi * hi[:, None], axis=0)
+        acc *= tl.load(router_ptr + slot).to(tl.float32)
+    tl.store(out_ptr + slot * 768 + cols, acc.to(tl.bfloat16))
+
+
 def invoke_fused_mxfp4_moe_gemv(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -535,6 +601,44 @@ def invoke_fused_mxfp4_moe_gemv(
     flat_w = topk_weights.reshape(-1)
     c_2d = c.view(num_slots, N)
     a_2d = a.view(-1, K)
+
+    if (
+        a_is_expanded
+        and mul_routed_weight
+        and expert_map is None
+        and top_k == 10
+        and num_tokens <= 16
+        and b.dtype == b_scale.dtype == torch.uint8
+        and a_2d.dtype == c_2d.dtype == torch.bfloat16
+        and a_2d.is_contiguous()
+        and a_2d.storage_offset() % 2 == 0
+        and b.shape == (512, 768, 512)
+        and b.stride() == (393216, 1, 768)
+        and b_scale.shape == (512, 768, 32)
+        and b_scale.stride() == (24576, 1, 768)
+        and c_2d.is_contiguous()
+        and flat_ids.is_contiguous()
+        and flat_w.is_contiguous()
+    ):
+        pairs = a_2d.view(torch.int32)
+        index = torch.empty_like(pairs)
+        counts = pairs.new_empty((num_slots,))
+        _compact_pairs[(num_slots,)](pairs, index, counts, num_warps=2)
+        bk = 32 if num_tokens <= 3 else 16
+        _sparse_w2[(num_slots, 12)](
+            pairs,
+            b,
+            b_scale,
+            flat_ids,
+            flat_w,
+            index,
+            counts,
+            c_2d,
+            64,
+            bk,
+            num_warps=bk // 8,
+        )
+        return
 
     block_k = (
         256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128

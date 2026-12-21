@@ -115,16 +115,50 @@ def _decode_selected_candidates(
 
 
 @triton.jit
-def _selected_cutoff(keys, bounds, K: tl.constexpr):
+def _sample_sorted(packed, ordered, samples):
     row = tl.program_id(0)
-    selected = tl.load(keys + row * K + tl.arange(0, K))
-    cutoff = tl.min(selected, axis=0)
-    tl.store(bounds + 2 * row, cutoff)
-    tl.store(bounds + 2 * row + 1, tl.sum((selected == cutoff).to(tl.int32), 0))
+    pos = tl.arange(0, 2048)
+    keys = tl.sort(tl.load(packed + row * 2048 + pos), descending=True)
+    tl.store(ordered + row * 2048 + pos, keys)
+    tl.store(samples + row * 32 + pos // 64, keys, pos % 64 == 63)
 
 
 @triton.jit
-def _select_owned(packed, bounds, out, K: tl.constexpr):
+def _candidate_tail(ordered, samples, prefix, tail, rows, rank):
+    row = tl.program_id(0)
+    pos = tl.arange(0, 128)
+    owner = pos // 32
+    keys = tl.load(samples + (owner * rows + row) * 32 + pos % 32)
+    sorted_keys = tl.sort(keys, descending=True)
+    bound = tl.max(tl.where(pos == 28, sorted_keys, -9223372036854775808), 0)
+    above = keys > bound
+    ties = keys == bound
+    left = 29 - tl.sum(above.to(tl.int32), 0)
+    keep = above | (ties & (tl.cumsum(ties.to(tl.int32), 0) <= left))
+    skip = 64 * tl.sum((keep & (owner == rank)).to(tl.int32), 0)
+    tl.store(prefix + row, skip)
+    offset = tl.arange(0, 256)
+    values = tl.load(ordered + row * 2048 + skip + offset, offset < 192, 0)
+    tl.store(tail + row * 192 + offset, values, offset < 192)
+
+
+@triton.jit
+def _selected_cutoff(exchange, bounds, local):
+    row = tl.program_id(0)
+    pos = tl.arange(0, 1024)
+    keys = tl.load(
+        exchange + (pos // 192 * local + row) * 192 + pos % 192,
+        pos < 768,
+        -9223372036854775808,
+    )
+    ordered = tl.sort(keys, descending=True)
+    cutoff = tl.max(tl.where(pos == 191, ordered, -9223372036854775808), 0)
+    tl.store(bounds + 2 * row, cutoff)
+    tl.store(bounds + 2 * row + 1, 192 - tl.sum((keys > cutoff).to(tl.int32), 0))
+
+
+@triton.jit
+def _select_owned(packed, bounds, prefix, out, K: tl.constexpr):
     row = tl.program_id(0)
     pos = tl.arange(0, K)
     keys = tl.load(packed + row * K + pos)
@@ -133,32 +167,61 @@ def _select_owned(packed, bounds, out, K: tl.constexpr):
     # Valid packed keys include the global ID, so only one rank can own a tie.
     above = (keys > cutoff).to(tl.int32)
     equal = (keys == cutoff) & (keys != -9223372036854775808)
+    # Cutoff copies in the guaranteed prefix were not in the exchange.
+    num_above = tl.sum(above, 0)
+    count += tl.maximum(tl.load(prefix + row) - num_above, 0)
     # Keep the large-row topk order: strict winners, then cutoff copies.
     first = tl.cumsum(above, axis=0)
     ties = tl.cumsum(equal.to(tl.int32), axis=0)
-    slot = tl.where(above != 0, first, tl.sum(above, 0) + ties) - 1
+    slot = tl.where(above != 0, first, num_above + ties) - 1
     keep = (above != 0) | (equal & (ties <= count))
     tl.store(out + row * K + slot, (~keys).to(tl.int32), keep)
+
+
+def _merge_owned(packed: torch.Tensor, out: torch.Tensor, comm) -> None:
+    """Find the exact DCP4 cutoff from 32 samples and 192 more keys per rank.
+
+    Sample every 64th key in each descending list. The 29th largest sample
+    ranks at most 29*64 + 3*63 = 2045 globally, with ties in rank/slot order.
+    Its 29 complete blocks are guaranteed winners. For the remaining 192
+    winners only the next 192 keys from each rank can matter.
+    """
+    rows, k = packed.shape
+    assert k == 2048 and rows % 4 == 0
+    local = rows // 4
+    ordered = torch.empty_like(packed)
+    sample = packed.new_empty((rows, 32))
+    samples = packed.new_empty((4 * rows, 32))
+    _sample_sorted[(rows,)](packed, ordered, sample, num_warps=8)
+    comm.all_gather(samples, sample)
+    prefix = out.new_empty((rows,))
+    tail = packed.new_empty((rows, 192))
+    _candidate_tail[(rows,)](
+        ordered, samples, prefix, tail, rows, comm.rank, num_warps=4
+    )
+    exchange = torch.empty_like(tail)
+    splits = [local] * 4
+    comm.all_to_all_single(exchange, tail, splits, splits)
+    cutoff = packed.new_empty((local, 2))
+    bounds = packed.new_empty((rows, 2))
+    _selected_cutoff[(local,)](exchange, cutoff, local, num_warps=8)
+    comm.all_gather(bounds, cutoff)
+    out.fill_(-1)
+    _select_owned[(rows,)](packed, bounds, prefix, out, k, num_warps=8)
 
 
 def row_sharded_merge(
     packed: torch.Tensor, out: torch.Tensor, comm, *, owned_only: bool = False
 ) -> None:
+    if owned_only:
+        _merge_owned(packed, out, comm)
+        return
     rows, k = packed.shape
     local = rows // 4
     exchange = torch.empty_like(packed)
     splits = [local] * 4
     comm.all_to_all_single(exchange, packed, splits, splits)
     candidates = exchange.view(4, local, k).transpose(0, 1).reshape(local, 4 * k)
-    if owned_only:
-        keys = candidates.topk(k, dim=-1, sorted=False).values
-        cutoff = packed.new_empty((local, 2))
-        bounds = packed.new_empty((rows, 2))
-        _selected_cutoff[(local,)](keys, cutoff, k, num_warps=8)
-        comm.all_gather(bounds, cutoff)
-        out.fill_(-1)
-        _select_owned[(rows,)](packed, bounds, out, k, num_warps=8)
-        return
     selected = torch.empty((local, k), device=out.device, dtype=out.dtype)
     select_dcp_candidates(candidates, selected)
     comm.all_gather(out, selected)

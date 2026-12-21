@@ -111,7 +111,30 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
         w2_bias: torch.Tensor | None,
         activation_key: QuantKey | None,
     ) -> mk.Mxfp4MoEWeights:
-        # Emulation dequantizes the checkpoint layout.
+        if (
+            current_platform.is_rocm()
+            and HAS_TRITON
+            and activation_key is None
+            and w13_bias is None
+            and w2_bias is None
+            and w13_weight.shape == (512, 1024, 384)
+            and w2_weight.shape == (512, 768, 512)
+            and w2_weight_scale.shape == (512, 768, 32)
+            and w13_weight.is_cuda
+            and can_dequant_routed_mxfp4(w13_weight, w13_weight_scale)
+            and can_dequant_routed_mxfp4(w2_weight, w2_weight_scale)
+            and layer.moe_config.in_dtype == torch.bfloat16
+            and layer.moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and layer.moe_config.experts_per_token == 10
+            and not layer.moe_config.is_lora_enabled
+            and not layer.moe_config.use_ep
+        ):
+            from vllm.platforms.rocm import on_gfx1100
+
+            if on_gfx1100():
+                w2_weight = w2_weight.mT.contiguous().mT
+                w2_weight_scale = w2_weight_scale.mT.contiguous().mT
+
         return (
             w13_weight,
             w2_weight,
@@ -297,7 +320,16 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
             and self.quant_config.w2_bias is None
             and not self.defer_finalize
             and can_dequant_routed_mxfp4(w1, w1_scale)
-            and can_dequant_routed_mxfp4(w2, w2_scale)
+            and (
+                can_dequant_routed_mxfp4(w2, w2_scale)
+                or (
+                    w2.shape == (512, 768, 512)
+                    and w2.stride() == (393216, 1, 768)
+                    and w2_scale.shape == (512, 768, 32)
+                    and w2_scale.stride() == (24576, 1, 768)
+                    and w2_scale.dtype == torch.uint8
+                )
+            )
         ):
             num_tokens, top_k = topk_ids.shape
             if num_tokens == 0:
@@ -392,6 +424,10 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                 intermediate_cache3, output, topk_ids, expert_map
             )
             return
+        if w2.shape == (512, 768, 512) and w2.stride() == (393216, 1, 768):
+            w2 = w2.contiguous()
+        if w2_scale is not None and w2_scale.stride() == (24576, 1, 768):
+            w2_scale = w2_scale.contiguous()
         # Dequantizing every local expert writes the whole layer in bf16/fp16
         # on each call. Dequantize only the batch's experts where possible.
         routed = None
