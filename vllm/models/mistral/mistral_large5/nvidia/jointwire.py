@@ -49,20 +49,37 @@ def merge_prefill_candidates(
         )
 
 
+def prefill_merge_interval(
+    chunks: list["DeepseekV32IndexerPrefillChunkMetadata"],
+) -> int:
+    """Overlap batches of large row-sharded merges with later query slices."""
+    if len(chunks) < 12:
+        return 0
+    rows = chunks[0].token_end - chunks[0].token_start
+    if not ROW_SHARDED_MIN_ROWS <= rows <= 640:
+        return 0
+    if not all(
+        c.skip_kv_gather and c.token_start == prev.token_end
+        for prev, c in zip(chunks, chunks[1:])
+    ):
+        return 0
+    return (2048 + rows - 1) // rows
+
+
 @contextmanager
 def prefill_query_gather(
     query: torch.Tensor,
-) -> Generator[torch.Tensor | None, None, None]:
+) -> Generator[tuple[torch.Tensor | None, torch.cuda.Stream | None], None, None]:
     """Gather the query while the indexer scores local keys."""
     from vllm.utils.torch_utils import aux_stream
 
     comm = getattr(get_dcp_group().device_communicator, "pynccl_comm", None)
     if comm is None or comm.disabled or torch.cuda.is_current_stream_capturing():
-        yield None
+        yield None, None
         return
     side = aux_stream()
     if side is None:
-        yield None
+        yield None, None
         return
     src = query.contiguous()
     dst = query.new_empty((4, *src.shape))
@@ -70,7 +87,7 @@ def prefill_query_gather(
     side.wait_stream(main)
     try:
         comm.all_gather(dst, src, stream=side)
-        yield dst
+        yield dst, side
     finally:
         main.wait_stream(side)
 

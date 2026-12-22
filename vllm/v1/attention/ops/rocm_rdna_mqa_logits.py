@@ -94,6 +94,8 @@ def try_rdna_fp8_mqa_logits(
     weights: torch.Tensor,
     lo: torch.Tensor,
     hi: torch.Tensor,
+    *,
+    split_k: list[torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """Return fused logits on supported RDNA inputs, or None for fallback."""
     k, scale = kv
@@ -129,7 +131,13 @@ def try_rdna_fp8_mqa_logits(
     else:
         input_mode = 0
         q = q.to(torch.bfloat16)
-        k = k.to(torch.bfloat16)
+        # Query slices of one gather share the same unscaled keys.
+        if split_k and split_k[0].shape == k.shape:
+            k = split_k[0]
+        else:
+            k = k.to(torch.bfloat16)
+            if split_k is not None:
+                split_k[:] = [k]
 
     scale = scale.reshape(-1).contiguous()
     lo = lo.reshape(-1).contiguous()

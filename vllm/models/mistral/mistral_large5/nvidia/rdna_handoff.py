@@ -3,9 +3,94 @@
 
 """Three-stream ML5 residual handoff to the next GDP block on gfx1100."""
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
+
+_MIXED_ROWS = (8067, 8070, 8073)
+_PREFIX = 1 << 23  # Two full four-rank SIMPLE loops in BF16 elements.
+
+
+def _channel_start(rows: int) -> int:
+    # Round half the elements up to RCCL's 8 KiB all-reduce cell boundary.
+    return ((rows * 1536 + 4095) // 4096) * 4096
+
+
+class MixedReduction:
+    """Validate the two-channel split once on the model's profile run."""
+
+    def __init__(self) -> None:
+        self.tested = False
+        self.ready = None
+
+    @staticmethod
+    def reduce(
+        comm, src: torch.Tensor, dst: torch.Tensor
+    ) -> tuple[torch.cuda.Event, ...]:
+        p, c = _PREFIX, _channel_start(src.size(0))
+        x, y = src.view(-1), dst.view(-1)
+        side = torch.cuda.current_stream()
+        comm.all_reduce(x[:p], y[:p], stream=side)
+        first = side.record_event()
+        comm.all_reduce(x[c : c + p], y[c : c + p], stream=side)
+        second = side.record_event()
+        # Preserve both partial loops' chunk boundaries and BF16 addition order.
+        tail = comm.all_reduce(torch.cat((x[p:c], x[c + p :])), stream=side)
+        y[p:c].copy_(tail[: c - p])
+        y[c + p :].copy_(tail[c - p :])
+        return first, second, side.record_event()
+
+    def calibrate(self, comm, side: torch.cuda.Stream) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self.tested = True
+        incompatible = (
+            comm.world_size != 4
+            or comm.nccl_version != 23004
+            or os.getenv("NCCL_TUNER_PLUGIN") != "none"
+            or bool(comm._stream_comms)
+        )
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            bad = torch.full(
+                (1,), int(incompatible), device=comm.device, dtype=torch.int32
+            )
+            if comm.all_reduce(bad, stream=side).item():
+                return
+            # Distinguish all four-input BF16 addition trees at every position.
+            probes = (
+                (238, 172, 103, -99),
+                (-197, 117, 232, 222),
+                (132, 245, -54, -229),
+                (-228, 182, 203, 81),
+            )
+            x = torch.empty(
+                (max(_MIXED_ROWS), 3072), device=comm.device, dtype=torch.bfloat16
+            )
+            full, split = torch.empty_like(x), torch.empty_like(x)
+            for rows in _MIXED_ROWS:
+                for values in probes:
+                    src = x[:rows].fill_(values[comm.rank])
+                    comm.all_reduce(src, full[:rows], stream=side)
+                    self.reduce(comm, src, split[:rows])
+                    bad.add_((full[:rows] != split[:rows]).any())
+            if not comm.all_reduce(bad, stream=side).item():
+                self.ready = (comm, comm.comm, side)
+
+    def supports(self, comm, side: torch.cuda.Stream, src: torch.Tensor) -> bool:
+        return (
+            self.ready is not None
+            and self.ready[0] is comm
+            and self.ready[1] is comm.comm
+            and self.ready[2] is side
+            and not comm._stream_comms
+            and src.size(0) in _MIXED_ROWS
+            and src.size(1) == 3072
+            and src.dtype == torch.bfloat16
+            and not torch.cuda.is_current_stream_capturing()
+        )
 
 
 @triton.jit
@@ -171,6 +256,41 @@ def read_gdp(
         reads = (weights[7], read, weights[8], gain, shortcut, normed)
     else:
         reads = (read, None, gain, None, normed, None)
+    if len(events) == 3:
+        assert rows in _MIXED_ROWS
+        qkv = mixer.new_empty((rows, 4608))
+        c = _channel_start(rows)
+        first = _PREFIX // 3072
+        mid, end = (c + 3071) // 3072, (c + _PREFIX) // 3072
+        # Straddling rows need the tail reduction too.
+        for i, (lo, hi) in enumerate(
+            ((0, first), (mid, end), (first, mid), (end, rows))
+        ):
+            if i < 3:
+                events[i].wait()
+            s = slice(lo, hi)
+            _wide_read[(hi - lo,)](
+                streams[s],
+                r0,
+                mixer[s],
+                w0,
+                r1,
+                routed[s],
+                shared[s],
+                w1,
+                updated[s],
+                *reads[:4],
+                reads[4][s],
+                normed[s] if dual else None,
+                0,
+                0,
+                True,
+                dual,
+                num_warps=8,
+                num_stages=1,
+            )
+            torch.mm(normed[s], projection.t(), out=qkv[s])
+        return updated, normed, shortcut, qkv
     qkv = None
     if events:
         assert len(events) == 4 and rows == 8064

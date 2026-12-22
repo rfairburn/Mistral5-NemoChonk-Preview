@@ -17,7 +17,7 @@ linear-attention, MoE, and quantization stacks:
 """
 
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, NamedTuple, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, cast
 from weakref import ref
 
 import regex as re
@@ -123,6 +123,9 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
+
+if TYPE_CHECKING:
+    from .rdna_handoff import MixedReduction
 
 logger = init_logger(__name__)
 
@@ -327,6 +330,7 @@ class _MixerOverlap:
     def __init__(self, mlp: MistralLatentMoE, stream: torch.cuda.Stream) -> None:
         self.mlp = mlp
         self.stream = stream
+        self.mixed: MixedReduction | None = None
         self.pipeline = False
         self.route_key = ""
         self.gdp = False
@@ -362,6 +366,7 @@ class _MixerOverlap:
         *,
         gather: bool = False,
         striped: bool = False,
+        mixed: bool = False,
         shortcut: torch.Tensor | None = None,
     ) -> None:
         main = torch.cuda.current_stream()
@@ -371,7 +376,12 @@ class _MixerOverlap:
             ref(get_forward_context()), main, src, dst, stage, shortcut
         )
         try:
-            if striped:
+            if mixed:
+                assert self.mixed is not None and not gather
+                with torch.cuda.stream(self.stream):
+                    ready = self.mixed.reduce(comm, src, dst)
+                self.pending = self.pending._replace(events=ready)
+            elif striped:
                 assert gather and src.size(0) == 2016 and dst.size(0) == 8064
                 events = []
                 for out, send in zip(dst.chunk(4), src.chunk(4), strict=True):
@@ -601,7 +611,12 @@ def _byrow_fork(
 
 
 def _fork_shared(
-    routed: torch.Tensor, x: torch.Tensor, name: LayerNameType, *, striped: bool
+    routed: torch.Tensor,
+    x: torch.Tensor,
+    name: LayerNameType,
+    *,
+    striped: bool,
+    gdp: bool = False,
 ) -> torch.Tensor:
     ctx = get_forward_context()
     entry = ctx.no_compile_layers[_resolve_layer_name(name)]
@@ -634,7 +649,15 @@ def _fork_shared(
     b = x.new_empty((routed.size(0), x.size(1)))
     comm = getattr(tp.device_communicator, "pynccl_comm", None)
     assert comm is not None and not comm.disabled
-    entry.launch(partial, b, "shared", comm, gather=gather, striped=striped)
+    mixed = False
+    if gdp and entry.mixed is not None and routed.size(0) >= 1024:
+        plan = entry.mixed
+        if not plan.tested and ctx.attn_metadata is None and routed.size(0) == 8192:
+            plan.calibrate(comm, entry.stream)
+        mixed = not gather and plan.supports(comm, entry.stream, partial)
+    entry.launch(
+        partial, b, "shared", comm, gather=gather, striped=striped, mixed=mixed
+    )
     return a
 
 
@@ -693,7 +716,7 @@ def _prepare_ffn(
         if entry.pending is not None:
             entry.join()
         raise
-    return _fork_shared(routed, x, name, striped=striped)
+    return _fork_shared(routed, x, name, striped=striped, gdp=True)
 
 
 def _project_gdp(
@@ -1391,6 +1414,7 @@ class MistralLarge5Model(nn.Module):
             self.norm = PPMissingLayer()
 
         # Wire cross-block wide-residual write+read fusion.
+        mixed = None
         for idx in range(self.start_layer, self.end_layer - 1):
             cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
@@ -1409,6 +1433,15 @@ class MistralLarge5Model(nn.Module):
                 and isinstance(gdp.wqkv_gate.quant_method, UnquantizedLinearMethod)
                 and gdp.wqkv_gate.weight.shape == (4608, 3072)
             ):
+                from .rdna_handoff import MixedReduction
+
+                if mixed is None:
+                    mixed = MixedReduction()
+                context = vllm_config.compilation_config.static_forward_context
+                assert cur_layer.mixer_overlap_name is not None
+                entry = context[cur_layer.mixer_overlap_name]
+                assert isinstance(entry, _MixerOverlap)
+                entry.mixed = mixed
                 cur_layer.to_gdp = True
                 cur_layer.next_route = next_layer.mixer_overlap_name or ""
                 next_layer.projected = True

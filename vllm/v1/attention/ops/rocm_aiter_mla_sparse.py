@@ -1228,6 +1228,8 @@ def rocm_fp8_mqa_logits(
     weights: torch.Tensor,
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
+    *,
+    split_k: list[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits for a single sequence without KV paging.
 
@@ -1242,6 +1244,7 @@ def rocm_fp8_mqa_logits(
             shape [M], dtype int32.
         cu_seqlen_ke: End indices (exclusive) for valid K per query position,
             shape [M], dtype int32.
+        split_k: Unscaled BF16 keys shared only by query slices of one gather.
 
     Returns:
         Logits tensor of shape [M, N], dtype `torch.float32`.
@@ -1280,7 +1283,9 @@ def rocm_fp8_mqa_logits(
                 try_rdna_fp8_mqa_logits,
             )
 
-            logits = try_rdna_fp8_mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
+            logits = try_rdna_fp8_mqa_logits(
+                q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, split_k=split_k
+            )
             if logits is not None:
                 return logits
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
@@ -1933,7 +1938,7 @@ def rocm_aiter_sparse_attn_indexer(
         )
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
-        gather = nullcontext(None)
+        gather = nullcontext((None, None))
         if (
             owned_only
             and joint_query is not None
@@ -1945,11 +1950,15 @@ def rocm_aiter_sparse_attn_indexer(
             and all(c.total_seq_lens > 3 * c.num_reqs for c in prefill_metadata.chunks)
         ):
             from vllm.models.mistral.mistral_large5.nvidia.jointwire import (
+                merge_prefill_candidates,
+                prefill_merge_interval,
                 prefill_query_gather,
             )
 
             gather = prefill_query_gather(joint_query)
-        with gather as early_query:
+        chunks = prefill_metadata.chunks
+        merged = 0
+        with gather as (early_query, side):
             if early_query is not None:
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
                     pack_dcp_candidates,
@@ -1958,7 +1967,9 @@ def rocm_aiter_sparse_attn_indexer(
                 packed = topk_indices_buffer.new_empty(
                     (early_query.size(1), topk_tokens), dtype=torch.int64
                 )
-            for chunk in prefill_metadata.chunks:
+                interval = prefill_merge_interval(chunks)
+            split_k: list[torch.Tensor] | None = None
+            for i, chunk in enumerate(chunks):
                 deinterleave_idx = chunk.pcp_deinterleave_idx
                 local_length = chunk.total_seq_lens
                 cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
@@ -1969,14 +1980,23 @@ def rocm_aiter_sparse_attn_indexer(
                     assert chunk.local_cu_seq_lens is not None
                     local_length = chunk.local_total_seq_lens
                     cu_lens = chunk.local_cu_seq_lens
-                    token_to_seq = (
-                        torch.searchsorted(
-                            cu_lens,
-                            torch.arange(local_length, device=q_fp8.device),
-                            right=True,
-                        ).to(torch.int32)
-                        - 1
-                    )
+                    if not owned_only or not chunk.skip_kv_gather:
+                        token_to_seq = (
+                            torch.searchsorted(
+                                cu_lens,
+                                torch.arange(local_length, device=q_fp8.device),
+                                right=True,
+                            ).to(torch.int32)
+                            - 1
+                        )
+                        split_k = None
+                        if (
+                            owned_only
+                            and 0 < local_length <= 65536
+                            and i + 1 < len(chunks)
+                            and chunks[i + 1].skip_kv_gather
+                        ):
+                            split_k = []
                     # Under PCP+DCP every rank must still enter the all-gather.
                     if local_length == 0 and deinterleave_idx is None:
                         selected = topk_indices_buffer[
@@ -2029,6 +2049,7 @@ def rocm_aiter_sparse_attn_indexer(
                     prefill_weights[chunk.token_start : chunk.token_end],
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
+                    split_k=split_k,
                 )
                 if candidate_blocks is not None:
                     from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -2098,6 +2119,17 @@ def rocm_aiter_sparse_attn_indexer(
                         output=packed[chunk.token_start : chunk.token_end],
                     )
                     del logits
+                    if interval and i + 1 - merged == interval and i + 3 < len(chunks):
+                        assert side is not None
+                        side.wait_stream(torch.cuda.current_stream())
+                        with torch.cuda.stream(side):
+                            merge_prefill_candidates(
+                                packed,
+                                topk_indices_buffer,
+                                chunks[merged : i + 1],
+                                dcp_rank,
+                            )
+                        merged = i + 1
                 elif deinterleave_idx is None:
                     _merge_dcp_topk_global(
                         logits,
@@ -2111,12 +2143,8 @@ def rocm_aiter_sparse_attn_indexer(
                     )
 
         if early_query is not None:
-            from vllm.models.mistral.mistral_large5.nvidia.jointwire import (
-                merge_prefill_candidates,
-            )
-
             merge_prefill_candidates(
-                packed, topk_indices_buffer, prefill_metadata.chunks, dcp_rank
+                packed, topk_indices_buffer, chunks[merged:], dcp_rank
             )
 
         exchange_shardq_topk(
