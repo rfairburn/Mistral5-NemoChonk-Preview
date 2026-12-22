@@ -10,6 +10,7 @@ KDA is in `mistral_kda_linear_attn`."""
 import functools
 import inspect
 import os
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -84,6 +85,9 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+if TYPE_CHECKING:
+    from .rdna_handoff import GDPOutput
 
 logger = init_logger(__name__)
 
@@ -751,6 +755,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.verify_glue = os.environ.get(
             "VLLM_MISTRAL_GDN_VERIFY_GLUE", "0"
         ).lower() in ("1", "true")
+        self.output_plan: GDPOutput | None = None
         self.o_proj = RowParallelLinear(
             self.output_dim,
             hidden_size,
@@ -1565,8 +1570,28 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # In the compiled graph: the norm's custom op still picks its launch
         # configuration from the batch size at run time.
-        output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
-        return output
+        normed = self.o_norm(output, gate)
+        if self.output_plan is not None:
+            return torch.ops.vllm.ml5_gdp_output(normed, layer_name)
+        return call_row_parallel(self.o_proj, normed)[0]
+
+
+def _gdp_output(x: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    ctx = get_forward_context()
+    layer = ctx.no_compile_layers[_resolve_layer_name(name)]
+    result = layer.output_plan.project(layer, x, ctx.attn_metadata is None)
+    if result is not None:
+        return result
+    return call_row_parallel(layer.o_proj, x)[0]
+
+
+def _gdp_output_fake(x: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    return x.new_empty((x.size(0), 3072))
+
+
+direct_register_custom_op(
+    op_name="ml5_gdp_output", op_func=_gdp_output, fake_impl=_gdp_output_fake
+)
 
 
 def mistral_large5_gdp_decay_beta(

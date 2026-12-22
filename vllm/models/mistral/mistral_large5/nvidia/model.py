@@ -1494,6 +1494,25 @@ class MistralLarge5Model(nn.Module):
 
         self.mixed_reduction = mixed
         self.sp_residual = make_sp_residual(vllm_config, self)
+        offload = vllm_config.offload_config
+        if (
+            mixed is not None
+            and self.sp_residual is None
+            and not vllm_config.model_config.enable_sleep_mode
+            and vllm_config.weight_transfer_config is None
+            and not offload.uva.cpu_offload_gb
+            and not offload.prefetch.offload_group_size
+        ):
+            for spec, layer in zip(self.layer_specs, self.layers, strict=True):
+                gdp = layer.self_attn
+                if (
+                    isinstance(gdp, MistralGDPAttention)
+                    and not spec.is_moe
+                    and gdp.o_proj.reduce_results
+                    and isinstance(gdp.o_proj.quant_method, UnquantizedLinearMethod)
+                    and gdp.o_proj.weight.shape == (3072, 384)
+                ):
+                    gdp.output_plan = mixed.output
 
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(
@@ -1944,6 +1963,7 @@ class MistralLarge5ForCausalLM(
         # Reloaded weights have not passed the profile-time GEMM checks.
         if self.model.mixed_reduction is not None:
             self.model.mixed_reduction.local = False
+            self.model.mixed_reduction.output.invalidate()
         loader = AutoWeightsLoader(self)
         return loader.load_weights(
             self._prepare_weights(weights),

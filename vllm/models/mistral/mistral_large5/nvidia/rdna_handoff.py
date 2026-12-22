@@ -7,9 +7,19 @@ import os
 
 import torch
 
+from vllm.distributed import get_tp_group
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import current_stream
 
 _MIXED_ROWS = (8067, 8070, 8073)
+_GDP_ROWS = (8064, *_MIXED_ROWS)
+# Distinguish all four-input BF16 addition trees at every position.
+_PROBES = (
+    (238, 172, 103, -99),
+    (-197, 117, 232, 222),
+    (132, 245, -54, -229),
+    (-228, 182, 203, 81),
+)
 _PREFIX = 1 << 23  # Two full four-rank SIMPLE loops in BF16 elements.
 
 
@@ -46,8 +56,13 @@ def _ring_sum(Parts, Output, rank, rows, cut, stride):
     tl.store(Output + i, acc)
 
 
-def _combine(parts: torch.Tensor, rank: int, rows: int) -> torch.Tensor:
-    result = parts.new_empty((2048, 3072))
+def _combine(parts: torch.Tensor, rank: int | None, rows: int) -> torch.Tensor:
+    if rank is None:
+        assert parts.shape == (4, rows, 3072) and rows in _GDP_ROWS
+        rank = 0
+        result = parts.new_empty((rows, 3072))
+    else:
+        result = parts.new_empty((2048, 3072))
     _ring_sum[(result.numel() // 1024,)](
         parts, result, rank, rows, _channel_start(rows), parts.stride(0), num_warps=4
     )
@@ -77,6 +92,113 @@ def _project_stripe(normed, projection, qkv, j, stride):
     torch.bmm(x, projection.t().expand(4, -1, -1), out=dst)
 
 
+class GDPOutput:
+    """Gather narrow GDP inputs instead of reducing the projected outputs."""
+
+    def __init__(self) -> None:
+        self.tested = False
+        self.ready = None
+        self.weights: dict[str, torch.Tensor | None] = {}
+
+    def invalidate(self) -> None:
+        self.weights.clear()
+        self.ready = None
+
+    @staticmethod
+    def _partials(x, weight, comm):
+        gathered = x.new_empty((4, x.size(0), 384))
+        comm.all_gather(gathered, x.contiguous())
+        return torch.bmm(gathered, weight.mT)
+
+    def _calibrate(self, comm) -> None:
+        from .model import _pynccl_only
+
+        self.tested = True
+        if comm is None or comm.disabled:
+            return
+        ok = (
+            _pynccl_only()
+            and comm.world_size == 4
+            and comm.nccl_version == 23004
+            and os.getenv("NCCL_TUNER_PLUGIN") == "none"
+            and not comm._stream_comms
+            and comm.rank == get_tp_group().rank_in_group
+        )
+        bad = torch.full((1,), int(not ok), device=comm.device, dtype=torch.int32)
+        if comm.all_reduce(bad).item():
+            return
+        for m in _GDP_ROWS:
+            parts = torch.empty((4, m, 3072), device=comm.device, dtype=torch.bfloat16)
+            for values in _PROBES:
+                for part, value in zip(parts, values, strict=True):
+                    part.fill_(value)
+                ref = get_tp_group().all_reduce(parts[comm.rank])
+                bad.add_((_combine(parts, None, m) != ref).any())
+            del part, parts, ref
+        if not comm.all_reduce(bad).item():
+            self.ready = (comm, comm.comm, current_stream())
+
+    def _check_layer(self, proj, comm) -> torch.Tensor | None:
+        w = proj.weight
+        ok = (
+            w.shape == (3072, 384)
+            and w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and w.device == comm.device
+            and proj.input_is_parallel
+            and proj.bias is None
+            and proj.tp_rank == comm.rank
+        )
+        bad = torch.full((1,), int(not ok), device=comm.device, dtype=torch.int32)
+        if comm.all_reduce(bad).item():
+            return None
+        weight = w.new_empty((4, 3072, 384))
+        comm.all_gather(weight, w)
+        gen = torch.Generator(device=w.device).manual_seed(536 + comm.rank)
+        x = w.new_empty((8192, 384)).normal_(generator=gen)
+        for m in _GDP_ROWS:
+            parts = self._partials(x[:m], weight, comm)
+            local = proj.quant_method.apply(proj, x[:m], bias=None)
+            ref = get_tp_group().all_reduce(local)
+            result = _combine(parts, None, m)
+            bad.add_((result.view(torch.int16) != ref.view(torch.int16)).any())
+            for block, src in zip(parts.split(512, 1), local.split(512), strict=True):
+                peer = torch.empty_like(block, memory_format=torch.contiguous_format)
+                comm.all_gather(peer, src)
+                bad.add_((block.view(torch.int16) != peer.view(torch.int16)).any())
+            del block, parts, src, local, ref, result
+        return None if comm.all_reduce(bad).item() else weight
+
+    def project(self, layer, x: torch.Tensor, profile: bool) -> torch.Tensor | None:
+        m = x.size(0)
+        if m not in _GDP_ROWS and not (profile and m == 8192):
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+        if profile and m == 8192 and not self.tested:
+            self._calibrate(comm)
+        if (
+            self.ready is None
+            or comm is not self.ready[0]
+            or comm.disabled
+            or comm.comm is not self.ready[1]
+            or comm._stream_comms
+            or current_stream() != self.ready[2]
+        ):
+            return None
+        key = layer.prefix
+        if m == 8192:
+            if key not in self.weights:
+                self.weights[key] = self._check_layer(layer.o_proj, comm)
+            return None
+        weight = self.weights.get(key)
+        if weight is None or x.shape != (m, 384) or x.dtype != torch.bfloat16:
+            return None
+        parts = self._partials(x, weight, comm)
+        return _combine(parts, None, m)
+
+
 class MixedReduction:
     """Validate the two-channel split once on the model's profile run."""
 
@@ -84,6 +206,7 @@ class MixedReduction:
         self.tested = False
         self.ready = None
         self.local = False
+        self.output = GDPOutput()
 
     @staticmethod
     def reduce(
@@ -119,19 +242,12 @@ class MixedReduction:
             )
             if comm.all_reduce(bad, stream=side).item():
                 return
-            # Distinguish all four-input BF16 addition trees at every position.
-            probes = (
-                (238, 172, 103, -99),
-                (-197, 117, 232, 222),
-                (132, 245, -54, -229),
-                (-228, 182, 203, 81),
-            )
             x = torch.empty((8192, 3072), device=comm.device, dtype=torch.bfloat16)
             full, split = torch.empty_like(x), torch.empty_like(x)
             local_bad = torch.zeros_like(bad)
             parts = x.view(4, 2048, 3072)
             for rows in _MIXED_ROWS:
-                for values in probes:
+                for values in _PROBES:
                     src = x[:rows].fill_(values[comm.rank])
                     comm.all_reduce(src, full[:rows], stream=side)
                     self.reduce(comm, src, split[:rows])

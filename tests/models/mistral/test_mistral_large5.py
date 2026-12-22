@@ -845,7 +845,7 @@ def test_ml5_clamped_relu2_flashinfer_activation_type():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize(
-    "rows,cut", [(8067, 12394496), (8070, 12398592), (8073, 12402688)]
+    "rows,cut", [(8064, 12386304), (8067, 12394496), (8070, 12398592), (8073, 12402688)]
 )
 def test_ml5_mixed_shared_ring(rows: int, cut: int):
     """RCCL restarts at each channel and rounds after each rank's addition."""
@@ -875,6 +875,9 @@ def test_ml5_mixed_shared_ring(rows: int, cut: int):
                 expected[start : start + chunk // 4].copy_(result)
                 start += chunk // 4
     assert torch.equal(actual.view(-1, 4).view(torch.int16), expected.view(torch.int16))
+    full = values.cuda()[:, None, None, :].expand(4, rows, 768, 4).contiguous()
+    projected = _combine(full.view(4, rows, 3072), None, rows)
+    assert torch.equal(projected.view(torch.int16), actual.view(torch.int16))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
