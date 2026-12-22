@@ -338,6 +338,15 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
             n1 = w1.shape[1]
             k2 = w2.shape[2] * 2
             n2 = w2.shape[1]
+            # The output can alias workspace13. Keep both GEMMs in workspace2
+            # for the gfx1100 packed layout so moe_sum cannot overwrite its input.
+            if (
+                w2.shape == (512, 768, 512)
+                and w2.stride() == (393216, 1, 768)
+                and n1 == k2
+                and top_k == 10
+            ):
+                workspace13, workspace2 = workspace2, workspace13
             intermediate_cache1 = _resize_cache(workspace13, (num_tokens, top_k, n1))
             intermediate_cache2 = _resize_cache(workspace2, (num_tokens * top_k, k2))
             intermediate_cache3 = _resize_cache(workspace13, (num_tokens, top_k, n2))

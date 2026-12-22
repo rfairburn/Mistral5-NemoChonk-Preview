@@ -4323,6 +4323,65 @@ def test_packed_mxfp4_xpu_strict_activation(
     assert (output > 0).all()
 
 
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="emulation backend targets ROCm")
+@pytest.mark.parametrize("m", [12, 2048])
+@torch.inference_mode()
+def test_mxfp4_expert_sum_with_workspace_output(m: int):
+    """The modular kernel can return the prefix of workspace13 as output."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
+        OCP_MXQuantizationEmulationTritonExperts,
+    )
+
+    torch.manual_seed(42)
+    e, k, n, topk = 512, 768, 1024, 10
+    act = MoEActivation.CLAMPED_RELU2_NO_MUL
+    config = make_dummy_moe_config(
+        num_experts=e,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n,
+        activation=act,
+        max_num_tokens=m,
+    )
+    config.activation_clamped_relu2_limit = 16.0
+    with torch.device("cuda"):
+        w1 = torch.randint(256, (e, n, k // 2), dtype=torch.uint8)
+        w2 = torch.randint(256, (e, n // 2, k), dtype=torch.uint8).mT
+        quant = mxfp4_w4a16_moe_quant_config(
+            torch.full((e, n, k // 32), 120, dtype=torch.uint8),
+            torch.full((e, n // 32, k), 120, dtype=torch.uint8).mT,
+        )
+        x = torch.randn(m, k, dtype=torch.bfloat16)
+        weights, ids = torch.rand(m, e).topk(topk)
+    with set_current_vllm_config(VllmConfig()):
+        experts = OCP_MXQuantizationEmulationTritonExperts(config, quant)
+    a, b, shape = experts.workspace_shapes(m, n, k, topk, e, e, None, act)
+    workspace13, workspace2 = x.new_empty(a), x.new_empty(b)
+    expected = x.new_empty(shape)
+    actual = workspace13.view(-1)[: expected.numel()].view_as(expected)
+    for out in (expected, actual):
+        experts.apply(
+            out,
+            x,
+            w1,
+            w2,
+            weights,
+            ids.int(),
+            act,
+            e,
+            None,
+            None,
+            None,
+            workspace13,
+            workspace2,
+            None,
+            False,
+        )
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 # The emulation dequantizes only the batch's distinct experts, one per slot:
 # with the fused MXFP4 kernel (bf16) for any batch, else by gathering them when
 # the batch has at most a quarter as many top-k slots as experts. It must give
