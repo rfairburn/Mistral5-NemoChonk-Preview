@@ -43,15 +43,20 @@ def _gemv_e2m1_to_f32(code):
 
 
 @triton.jit
+def _unpack_half(raw, scale):
+    # Put both E2M1 nibbles in FP16 lanes, biased by -14.
+    # Magnitude 1 uses an FP16 subnormal before rescaling.
+    spread = (raw | (raw << 12)).to(tl.uint32)
+    bits = ((spread << 9) & 0x0E000E00) | ((spread << 12) & 0x80008000)
+    lo = bits.to(tl.uint16).to(tl.float16, bitcast=True)
+    hi = (bits >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+    return (lo * scale).to(tl.float32), (hi * scale).to(tl.float32)
+
+
+@triton.jit
 def _unpack_pair(raw, HALF: tl.constexpr):
     if HALF:
-        # Put both E2M1 nibbles in FP16 lanes, biased by -14.
-        # Magnitude 1 uses an FP16 subnormal before rescaling.
-        spread = (raw | (raw << 12)).to(tl.uint32)
-        bits = ((spread << 9) & 0x0E000E00) | ((spread << 12) & 0x80008000)
-        lo = bits.to(tl.uint16).to(tl.float16, bitcast=True)
-        hi = (bits >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
-        return (lo * 16384.0).to(tl.float32), (hi * 16384.0).to(tl.float32)
+        return _unpack_half(raw, 16384.0)
     return _gemv_e2m1_to_f32(raw & 15), _gemv_e2m1_to_f32(raw >> 4)
 
 
@@ -621,6 +626,43 @@ def _compact_pairs(a_ptr, index_ptr, count_ptr):
 
 
 @triton.jit
+def _sparse_dot(
+    a_ptr,
+    weights,
+    scales,
+    index_ptr,
+    slot,
+    dense,
+    count,
+    HALF: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    FOLD: tl.constexpr,
+):
+    acc = tl.zeros((BLOCK_N,), tl.float32)
+    for t in range(0, count, BLOCK_K):
+        p = t + tl.arange(0, BLOCK_K)
+        idx = tl.load(index_ptr + slot * 512 + p, (p < count) & ~dense, 0)
+        idx = tl.where(dense, p, idx)
+        raw = tl.load(a_ptr + slot * 512 + idx, p < count, 0)
+        lo = (raw << 16).to(tl.float32, bitcast=True)
+        hi = (raw & -65536).to(tl.float32, bitcast=True)
+        code = tl.load(weights + idx[:, None] * 768).to(tl.int32)
+        exp = tl.load(scales + (idx[:, None] // 16) * 768)
+        if FOLD:
+            # Fuse the unpack bias and E8M0 scale into one exact half product.
+            bits = ((exp.to(tl.int32) - 98) << 10).to(tl.uint16)
+            w_lo, w_hi = _unpack_half(code, bits.to(tl.float16, bitcast=True))
+        else:
+            scale = _e8m0_to_f32(exp)
+            w_lo, w_hi = _unpack_pair(code, HALF)
+            w_lo *= scale
+            w_hi *= scale
+        acc += tl.sum(w_lo * lo[:, None] + w_hi * hi[:, None], axis=0)
+    return acc
+
+
+@triton.jit
 def _sparse_w2(
     a_ptr,
     b_ptr,
@@ -643,21 +685,38 @@ def _sparse_w2(
         scales = scale_ptr + expert * 24576 + cols[None, :]
         # Do not skip zero times a non-finite dequantized weight.
         exps = tl.load(scales + tl.arange(0, 32)[:, None] * 768)
-        dense = tl.max(exps.to(tl.int32)) > 252
+        largest = tl.max(exps.to(tl.int32))
+        dense = largest > 252
         count = tl.where(dense, 512, tl.load(count_ptr + slot))
-        for t in range(0, count, BLOCK_K):
-            p = t + tl.arange(0, BLOCK_K)
-            idx = tl.load(index_ptr + slot * 512 + p, (p < count) & ~dense, 0)
-            idx = tl.where(dense, p, idx)
-            raw = tl.load(a_ptr + slot * 512 + idx, p < count, 0)
-            lo = (raw << 16).to(tl.float32, bitcast=True)
-            hi = (raw & -65536).to(tl.float32, bitcast=True)
-            code = tl.load(weights + idx[:, None] * 768).to(tl.int32)
-            scale = _e8m0_to_f32(tl.load(scales + (idx[:, None] // 16) * 768))
-            w_lo, w_hi = _unpack_pair(code, HALF)
-            w_lo *= scale
-            w_hi *= scale
-            acc += tl.sum(w_lo * lo[:, None] + w_hi * hi[:, None], axis=0)
+        # Both the multiplier and every nonzero E2M1 product must fit FP16.
+        if HALF and (tl.min(exps.to(tl.int32)) >= 104) & (largest <= 128):
+            acc = _sparse_dot(
+                a_ptr,
+                weights,
+                scales,
+                index_ptr,
+                slot,
+                dense,
+                count,
+                HALF,
+                BLOCK_N,
+                BLOCK_K,
+                True,
+            )
+        else:
+            acc = _sparse_dot(
+                a_ptr,
+                weights,
+                scales,
+                index_ptr,
+                slot,
+                dense,
+                count,
+                HALF,
+                BLOCK_N,
+                BLOCK_K,
+                False,
+            )
         acc *= tl.load(router_ptr + slot).to(tl.float32)
     tl.store(out_ptr + slot * 768 + cols, acc.to(tl.bfloat16))
 

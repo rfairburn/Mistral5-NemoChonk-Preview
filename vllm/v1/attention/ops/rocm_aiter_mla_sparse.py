@@ -644,6 +644,94 @@ def _rdna_e4m3_to_f16(x):
 
 
 @triton.jit
+def _read_index_page(K, Sc, page, local, mask, step: tl.constexpr):
+    d = tl.arange(0, 128)
+    k = tl.load(K + page * step + local[:, None] * 128 + d[None, :], mask[:, None], 0.0)
+    sc = tl.load(Sc + page * (step // 4) + 2048 + local, mask, 0.0)
+    return _rdna_e4m3_to_f16(k), sc
+
+
+@triton.jit
+def _rdna_triple_mqa_logits(
+    Q,
+    K,
+    Sc,
+    W,
+    L,
+    T,
+    Out,
+    sq: tl.constexpr,
+    sw: tl.constexpr,
+    step: tl.constexpr,
+    st: tl.constexpr,
+    max_blocks: tl.constexpr,
+    width: tl.constexpr,
+    S: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Fit three four-head queries into one 16-column WMMA tile.
+    r = 3 * tl.program_id(0)
+    a = tl.minimum(tl.maximum(tl.load(L + r), 0), width)
+    b = tl.minimum(tl.maximum(tl.load(L + r + 1), 0), width)
+    c = tl.minimum(tl.maximum(tl.load(L + r + 2), 0), width)
+    end = tl.maximum(a, tl.maximum(b, c))
+    h = tl.arange(0, 16)
+    d = tl.arange(0, 128)
+    row = r + h // 4
+    q = _rdna_e4m3_to_f16(
+        tl.load(
+            Q + row[:, None] * sq + (h[:, None] % 4) * 128 + d[None, :],
+            h[:, None] < 12,
+            0.0,
+        )
+    )
+    w = tl.load(W + row * sw + h % 4, h < 12, 0.0).to(tl.float32)
+    group = tl.arange(0, 4)
+    for start in tl.range(tl.program_id(1) * B, end, S * B):
+        pos = start + tl.arange(0, B)
+        j = start // 64
+        local = pos - j * 64
+        # Each row's page lookup is independently guarded.
+        ok = j < max_blocks
+        u = tl.load(T + r * st + j, ok & (start < a), -1).to(tl.int64)
+        v = tl.load(T + (r + 1) * st + j, ok & (start < b), -1).to(tl.int64)
+        z = tl.load(T + (r + 2) * st + j, ok & (start < c), -1).to(tl.int64)
+        # Flattened rows may belong to different sequences or end mid-tile.
+        page = tl.maximum(u, tl.maximum(v, z))
+        while page >= 0:
+            len0 = tl.where(u == page, a, 0)
+            len1 = tl.where(v == page, b, 0)
+            len2 = tl.where(z == page, c, 0)
+            stop = tl.maximum(len0, tl.maximum(len1, len2))
+            key, scale = _read_index_page(K, Sc, page, local, pos < stop, step)
+            values = tl.maximum(tl.dot(key, tl.trans(q)), 0.0)
+            left, right = tl.split(tl.reshape(values, (B, 4, 2, 2)))
+            a0, a2 = tl.split(left)
+            a1, a3 = tl.split(right)
+            wleft, wright = tl.split(tl.reshape(w, (4, 2, 2)))
+            w0, w2 = tl.split(wleft)
+            w1, w3 = tl.split(wright)
+            # Match the four-head reduction within and then across half-waves.
+            sums = tl.fma(a0, w0[None, :], a2 * w2[None, :]) + tl.fma(
+                a1, w1[None, :], a3 * w3[None, :]
+            )
+            lengths = tl.where(
+                group == 0,
+                len0,
+                tl.where(group == 1, len1, tl.where(group == 2, len2, 0)),
+            )
+            tl.store(
+                Out + (r + group[None, :]) * width + pos[:, None],
+                sums * scale[:, None],
+                pos[:, None] < lengths[None, :],
+            )
+            u = tl.where(u == page, -1, u)
+            v = tl.where(v == page, -1, v)
+            z = tl.where(z == page, -1, z)
+            page = tl.maximum(u, tl.maximum(v, z))
+
+
+@triton.jit
 def _fp8_paged_mqa_logits_decode_kernel(
     q_ptr,  # fp8 [B, NEXT_N, H, D]
     kv_val_ptr,  # fp8, block-flat: [num_blocks, block_size*(D+4)]
@@ -780,6 +868,39 @@ def rocm_fp8_paged_mqa_logits_triton(
     # device CU count (304 on gfx942, 256 on gfx950) rather than a gfx950-sized
     # constant. All terms are static at launch, so the grid stays CUDA-graph-safe.
     rows = batch_size * next_n
+    if (
+        rdna
+        and next_n == 1
+        and rows in (3, 6, 9, 12)
+        and max_model_len == 65536
+        and q_fp8.stride(2) == 128
+        and q_fp8.stride(3) == weights.stride(1) == block_tables.stride(1) == 1
+        and block_tables.dtype == torch.int32
+        and kv_val.stride(1) == kv_scale.stride(1) == 1
+        and kv_val.stride(0) == 4 * kv_scale.stride(0)
+    ):
+        splits, tile = (768, 16) if rows <= 6 else (384, 32)
+        _rdna_triple_mqa_logits[(rows // 3, splits)](
+            q_fp8,
+            kv_val,
+            kv_scale,
+            weights,
+            cl,
+            block_tables,
+            out_logits,
+            q_fp8.stride(0),
+            weights.stride(0),
+            kv_val.stride(0),
+            block_tables.stride(0),
+            max_blocks,
+            max_model_len,
+            splits,
+            tile,
+            num_warps=1,
+            num_stages=1,
+        )
+        return out_logits
+
     tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
     if rdna:
         N_SPLITS = min(192, tiles_cap)
@@ -1817,7 +1938,6 @@ def rocm_aiter_sparse_attn_indexer(
             owned_only
             and joint_query is not None
             and 2048 <= joint_query.size(0) <= 8192
-            and not has_decode
             and topk_tokens == 2048
             and topk_indices_buffer.size(1) == topk_tokens
             and topk_indices_buffer.is_contiguous()
