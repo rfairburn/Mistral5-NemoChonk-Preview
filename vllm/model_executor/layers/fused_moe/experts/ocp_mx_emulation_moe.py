@@ -13,6 +13,7 @@ is applied on activations via `moe_kernel_quantize_input`.
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -385,6 +386,22 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                         topk_ids, tile_m, global_num_experts, expert_map
                     )
                 )
+                fuse_relu2 = (
+                    adaptive
+                    and not envs.VLLM_BATCH_INVARIANT
+                    and activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+                    and self.activation_config.activation_clamped_relu2_limit == 16.0
+                    and not apply_router_weight_on_input
+                    and hidden_states.dtype == torch.bfloat16
+                    and intermediate_cache1.dtype
+                    == intermediate_cache2.dtype
+                    == torch.bfloat16
+                    and intermediate_cache1.is_contiguous()
+                    and intermediate_cache2.is_contiguous()
+                    and n1 == k2 == 1024
+                    and w1.shape == (512, 1024, 384)
+                    and w1.is_contiguous()
+                )
                 invoke_fused_mxfp4_moe_gemm(
                     hidden_states,
                     w1,
@@ -399,12 +416,15 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     block_size_m=tile_m,
                     adaptive_tail=adaptive,
                     mul_routed_weight=apply_router_weight_on_input,
+                    # W2 reuses W1 storage, including skipped padding slots.
+                    relu2_out=intermediate_cache2 if fuse_relu2 else None,
                 )
-                self.activation(
-                    activation,
-                    intermediate_cache2,
-                    intermediate_cache1.view(-1, n1),
-                )
+                if not fuse_relu2:
+                    self.activation(
+                        activation,
+                        intermediate_cache2,
+                        intermediate_cache1.view(-1, n1),
+                    )
                 invoke_fused_mxfp4_moe_gemm(
                     intermediate_cache2,
                     w2,

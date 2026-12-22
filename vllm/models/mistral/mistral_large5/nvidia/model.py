@@ -17,7 +17,8 @@ linear-attention, MoE, and quantization stacks:
 """
 
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, cast
+from typing import ClassVar, NamedTuple, cast
+from weakref import ref
 
 import regex as re
 import torch
@@ -32,7 +33,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -311,10 +312,62 @@ def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None
     return name
 
 
+class _PendingMixer(NamedTuple):
+    owner: ref[ForwardContext]
+    main: torch.cuda.Stream
+    src: torch.Tensor | None
+    dst: torch.Tensor
+    reduce: bool
+
+
 class _MixerOverlap:
     def __init__(self, mlp: MistralLatentMoE, stream: torch.cuda.Stream) -> None:
         self.mlp = mlp
         self.stream = stream
+        self.pipeline = False
+        self.pending: _PendingMixer | None = None
+
+    def drain(self) -> None:
+        if self.pending is None:
+            return
+        if (
+            self.pending.owner() is not None
+            or self.pending.main != torch.cuda.current_stream()
+        ):
+            raise RuntimeError("Unjoined mixer collective")
+        # The previous forward was interrupted before its join.
+        self.join()
+
+    def check_owner(self, reduce: bool) -> None:
+        if (
+            self.pending is None
+            or self.pending.owner() is not get_forward_context()
+            or self.pending.main != torch.cuda.current_stream()
+            or self.pending.reduce != reduce
+        ):
+            raise RuntimeError("Unexpected mixer collective")
+
+    def launch(self, src: torch.Tensor, dst: torch.Tensor, reduce: bool, comm) -> None:
+        main = torch.cuda.current_stream()
+        self.stream.wait_stream(main)
+        # Keep main-stream buffers alive until the matching wait is enqueued.
+        self.pending = _PendingMixer(ref(get_forward_context()), main, src, dst, reduce)
+        try:
+            if reduce:
+                comm.all_reduce(src, dst, stream=self.stream)
+            else:
+                comm.all_gather(dst, src, stream=self.stream)
+        except BaseException:
+            self.join()
+            raise
+
+    def join(self) -> torch.Tensor:
+        assert self.pending is not None
+        _, main, src, dst, _ = self.pending
+        if src is not None:
+            main.wait_stream(self.stream)
+        self.pending = None
+        return dst
 
 
 def _mixer_routed(
@@ -328,6 +381,8 @@ def _mixer_routed(
     tp = get_tp_group()
     comm = getattr(tp.device_communicator, "pynccl_comm", None)
     side = entry.stream
+    if entry.pipeline:
+        entry.drain()
     if not partial.is_contiguous() or comm is None or comm.disabled:
         update = tp.all_reduce(partial)
         inputs, logits = mlp.routed_prologue(shortcut, None)
@@ -343,6 +398,16 @@ def _mixer_routed(
         routed = mlp.experts(inputs, logits)
     finally:
         main.wait_stream(side)
+    if (
+        entry.pipeline
+        and routed.size(0) >= 1024
+        and routed.size(0) % 4 == 0
+        and _pynccl_only()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        # Reduce across the residual update, then gather across the latent projection.
+        src = routed.contiguous()
+        entry.launch(src, torch.empty_like(src), True, comm)
     return update, routed
 
 
@@ -353,6 +418,27 @@ def _shared_tp(
     h = gemm(x, w1.chunk(4)[rank], None)
     h = torch.ops.vllm.mistral_large5_clamped_relu2(h, clamp_scale)
     return gemm(h, w2.chunk(4, dim=1)[rank], None)
+
+
+def _pynccl_only() -> bool:
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    device = get_tp_group().device_communicator
+    # Only bypass the dispatcher when PyNccl is the sole reduction backend.
+    return (
+        isinstance(device, CudaCommunicator)
+        and not envs.VLLM_BATCH_INVARIANT
+        and not envs.VLLM_USE_NCCL_SYMM_MEM
+        and (device.fi_ar_comm is None or device.fi_ar_comm.disabled)
+        and device.fi_pcie_ipc_ar_comm is None
+        and device.symm_mem_comm is None
+        and all(
+            c is None or c.disabled
+            for c in (device.ca_comm, device.qr_comm, device.aiter_ar_comm)
+        )
+    )
 
 
 def _byrow(
@@ -372,24 +458,7 @@ def _byrow(
     by_row = m >= 1024 and m % 4 == 0
     decode = m in (4, 8, 12, 16) and routed.is_contiguous()
     if (by_row or decode) and comm is not None and not comm.disabled:
-        from vllm.distributed.device_communicators.cuda_communicator import (
-            CudaCommunicator,
-        )
-
-        device = tp.device_communicator
-        # Only bypass the dispatcher when PyNccl is the sole reduction backend.
-        if (
-            isinstance(device, CudaCommunicator)
-            and not envs.VLLM_BATCH_INVARIANT
-            and not envs.VLLM_USE_NCCL_SYMM_MEM
-            and (device.fi_ar_comm is None or device.fi_ar_comm.disabled)
-            and device.fi_pcie_ipc_ar_comm is None
-            and device.symm_mem_comm is None
-            and all(
-                c is None or c.disabled
-                for c in (device.ca_comm, device.qr_comm, device.aiter_ar_comm)
-            )
-        ):
+        if _pynccl_only():
             main = torch.cuda.current_stream()
             side = entry.stream
             a = torch.empty_like(routed, memory_format=torch.contiguous_format)
@@ -417,6 +486,58 @@ def _byrow(
     if comm is None or comm.disabled:
         return tp.all_reduce(routed), tp.all_reduce(y)
     return torch.ops.vllm.ml5_reduce_pair(routed, y)
+
+
+def _byrow_fork(
+    routed: torch.Tensor, x: torch.Tensor, name: LayerNameType
+) -> torch.Tensor:
+    ctx = get_forward_context()
+    entry = ctx.no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    main = torch.cuda.current_stream()
+    if entry.pending is None:
+        a, b = _byrow(routed, x, name)
+        entry.pending = _PendingMixer(ref(ctx), main, None, b, False)
+        return a
+
+    entry.check_owner(True)
+    tp = get_tp_group()
+    try:
+        partial = entry.mlp.shared_experts(x.chunk(4)[tp.rank_in_group])
+    finally:
+        a = entry.join()
+    assert partial.is_contiguous()
+    b = torch.empty_like(x, memory_format=torch.contiguous_format)
+    comm = getattr(tp.device_communicator, "pynccl_comm", None)
+    assert comm is not None and not comm.disabled
+    entry.launch(partial, b, False, comm)
+    return a
+
+
+def _byrow_fork_fake(
+    routed: torch.Tensor, x: torch.Tensor, name: LayerNameType
+) -> torch.Tensor:
+    return torch.empty_like(routed)
+
+
+def _byrow_join(projected: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    ctx = get_forward_context()
+    entry = ctx.no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    entry.check_owner(False)
+    return entry.join()
+
+
+def _byrow_join_fake(projected: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    return torch.empty_like(projected)
+
+
+direct_register_custom_op(
+    op_name="ml5_byrow_fork", op_func=_byrow_fork, fake_impl=_byrow_fork_fake
+)
+direct_register_custom_op(
+    op_name="ml5_byrow_join", op_func=_byrow_join, fake_impl=_byrow_join_fake
+)
 
 
 def _byrow_fake(
@@ -474,6 +595,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.ffn_wide_residual: WideResidualConnection | None = None
         self.mlp: MistralLatentMoE | ClampedReLU2FeedForward | None = None
         self.token_shared = False
+        self.overlap_gather = False
         if spec.has_ffn:
             self.post_attention_layernorm = RMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps
@@ -525,10 +647,23 @@ class MistralLarge5DecoderLayer(nn.Module):
             and isinstance(self.mlp, MistralLatentMoE)
             and self.mlp.pair
         ):
+            from vllm.compilation.breakable_cudagraph import (
+                is_breakable_cudagraph_enabled,
+            )
+            from vllm.config import CUDAGraphMode
+
+            compilation = vllm_config.compilation_config
+            self.overlap_gather = (
+                self.token_shared
+                and compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                and not is_breakable_cudagraph_enabled(compilation)
+            )
             self.mixer_overlap_name = f"{prefix}.mixer_overlap"
             context = vllm_config.compilation_config.static_forward_context
             assert self.mixer_overlap_name not in context
-            context[self.mixer_overlap_name] = _MixerOverlap(self.mlp, mixer_stream)
+            entry = _MixerOverlap(self.mlp, mixer_stream)
+            entry.pipeline = self.overlap_gather
+            context[self.mixer_overlap_name] = entry
             mixer_reduce = False
         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
         if spec.is_linear_attention:
@@ -757,7 +892,14 @@ class MistralLarge5DecoderLayer(nn.Module):
             connection = self.ffn_wide_residual
             if isinstance(self.mlp, MistralLatentMoE):
                 if early_routed is not None:
-                    if self.token_shared:
+                    if self.overlap_gather:
+                        assert self.mixer_overlap_name is not None
+                        routed_output = torch.ops.vllm.ml5_byrow_fork(
+                            early_routed,
+                            ffn_input,
+                            _encode_layer_name(self.mixer_overlap_name),
+                        )
+                    elif self.token_shared:
                         assert self.mixer_overlap_name is not None
                         routed_output, shared_output = torch.ops.vllm.ml5_byrow(
                             early_routed,
@@ -772,6 +914,11 @@ class MistralLarge5DecoderLayer(nn.Module):
                     routed_output = self.mlp.routed_epilogue(
                         routed_output, reduced=True
                     )
+                    if self.overlap_gather:
+                        assert self.mixer_overlap_name is not None
+                        shared_output = torch.ops.vllm.ml5_byrow_join(
+                            routed_output, _encode_layer_name(self.mixer_overlap_name)
+                        )
                 elif overlap is not None:
                     shared_output = self.mlp.shared_experts(ffn_input)
                     if scatter is not None:

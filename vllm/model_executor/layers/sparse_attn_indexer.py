@@ -1619,6 +1619,16 @@ class SparseAttnIndexer(CustomOp):
         k: torch.Tensor | None,
         weights: torch.Tensor,
     ):
+        return self.forward_hip_with_query(hidden_states, q_quant, k, weights, None)
+
+    def forward_hip_with_query(
+        self,
+        hidden_states: torch.Tensor,
+        q_quant: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        k: torch.Tensor | None,
+        weights: torch.Tensor,
+        joint_query: torch.Tensor | None,
+    ):
         assert not self.use_fp4_cache, "AMD platform doesn't support fp4 cache yet"
         assert isinstance(q_quant, torch.Tensor), (
             "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
@@ -1655,6 +1665,7 @@ class SparseAttnIndexer(CustomOp):
                 dcp_rank=self.dcp_rank,
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
+                joint_query=joint_query,
             )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "

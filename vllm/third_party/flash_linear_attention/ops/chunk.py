@@ -35,6 +35,7 @@ def chunk_gated_delta_rule_fwd(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    output_fn=chunk_fwd_o,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -73,7 +74,7 @@ def chunk_gated_delta_rule_fwd(
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
     )
-    o = chunk_fwd_o(
+    o = output_fn(
         q=q,
         k=k,
         v=v_new,

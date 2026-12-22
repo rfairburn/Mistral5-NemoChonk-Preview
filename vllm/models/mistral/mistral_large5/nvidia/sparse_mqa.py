@@ -574,6 +574,11 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         num_tokens = attn_metadata.num_actual_tokens
+        # Attention views queries using the local head count. Undo that view
+        # for queries already gathered by the indexer, before slicing padding.
+        if query.size(0) != output.size(0):
+            assert self.dcp_world_size == 4 and query.size(0) == 4 * output.size(0)
+            query = query.view(output.size(0), 4 * self.num_heads, self.head_size)
         query, output = query[:num_tokens], output[:num_tokens]
         topk_indices = cast("Any", layer).topk_indices_buffer[:num_tokens]
         page_size = kv_cache.shape[2]
@@ -665,7 +670,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         assert self.dcp_manager.query_gather is not None, (
             "MLADCPManager builds no query gather with use_pcp=True"
         )
-        query = self.dcp_manager.query_gather(query.contiguous())
+        if query.size(1) == self.num_heads:
+            query = self.dcp_manager.query_gather(query.contiguous())
         local_indices, valid_counts = triton_filter_and_convert_dcp_index(
             token_to_req,
             block_table,
@@ -807,7 +813,10 @@ class MistralSparseMQAAttention(nn.Module):
                 else hidden_states
             )
             assert isinstance(indexer_input, torch.Tensor)
-            self.indexer(indexer_input)
+            if self.indexer.gather_query:
+                query = self.indexer(indexer_input, query)
+            else:
+                self.indexer(indexer_input)
         attn_output = self.attn(query, key, value)
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output

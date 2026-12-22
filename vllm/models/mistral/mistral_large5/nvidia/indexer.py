@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -657,7 +658,33 @@ class MistralLarge5Indexer(nn.Module):
             ),
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        parallel = vllm_config.parallel_config
+        self.gather_query = False
+        if self.use_fused_fp8 and current_platform.is_rocm():
+            from vllm.compilation.breakable_cudagraph import (
+                is_breakable_cudagraph_enabled,
+            )
+            from vllm.platforms.rocm import on_gfx1100
+
+            self.gather_query = (
+                on_gfx1100()
+                and parallel.decode_context_parallel_size == 4
+                and parallel.tensor_parallel_size == 4
+                and parallel.cp_kv_cache_interleave_size == 1
+                and not parallel.use_ubatching
+                and not envs.VLLM_BATCH_INVARIANT
+                # Breakable graphs require caller-owned outputs across replay.
+                and not is_breakable_cudagraph_enabled(vllm_config.compilation_config)
+                and vllm_config.lora_config is None
+                and config.num_attention_heads == 16
+                and getattr(config, "head_dim", None) == 256
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and self.topk_tokens == 2048
+            )
+
+    def forward(
+        self, hidden_states: torch.Tensor, query: torch.Tensor | None = None
+    ) -> torch.Tensor:
         q_in = self.q_input_norm(hidden_states)
         q, _ = self.wq_b(q_in)
         q = q.view(-1, self.n_heads, self.head_dim)
@@ -683,6 +710,10 @@ class MistralLarge5Indexer(nn.Module):
                 _encode_layer_name(self.k_cache.prefix),
                 self.k_amax_floor,
             )
+            if query is not None and self.gather_query:
+                return self.indexer_op.forward_hip_with_query(
+                    hidden_states, q_fp8, None, weights, joint_query=query
+                )
             return self.indexer_op(hidden_states, q_fp8, None, weights)
 
         k = self.k_norm(k)

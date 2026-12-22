@@ -188,6 +188,15 @@ def gated_delta_net_prefill(
         [sequences, value_heads, value_dim, key_dim] in float32.
 
     """
+    if torch.version.hip and q.shape[0] >= 512:
+        from vllm.models.mistral.mistral_large5.nvidia.gdp_compact import (
+            can_compact,
+            compact_prefill,
+        )
+
+        if can_compact(q, k, v, g, beta, initial_state, cu_seqlens):
+            steps = _householder_step_offsets(cu_seqlens, 3)
+            return compact_prefill(q, k, v, g, beta, initial_state, steps)
     num_householder = k.shape[2]
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     output, final_state = chunk_gated_delta_rule(

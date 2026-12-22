@@ -1576,7 +1576,10 @@ def rocm_aiter_sparse_attn_indexer_fake(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    joint_query: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if joint_query is not None:
+        return joint_query.new_empty((joint_query.shape[0], 4096))
     return topk_indices_buffer
 
 
@@ -1606,6 +1609,7 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    joint_query: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -1711,6 +1715,7 @@ def rocm_aiter_sparse_attn_indexer(
             dcp_rank=dcp_rank,
             dcp_world_size=dcp_world_size,
             cp_interleave=cp_interleave,
+            joint_query=joint_query,
         )
     layer_attn_metadata = attn_metadata[k_cache_prefix]
     assert isinstance(layer_attn_metadata, DeepseekV32IndexerMetadata)
@@ -2053,6 +2058,19 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_tokens,
             )
 
+        if (
+            joint_query is not None
+            and ml5_rdna
+            and not has_prefill
+            and not decode_metadata.requires_padding
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.jointwire import (
+                gather_query_candidates,
+            )
+
+            gathered = gather_query_candidates(logits, topk_indices, joint_query)
+            if gathered is not None:
+                return gathered
         _merge_dcp_topk_global(
             logits,
             topk_indices,
@@ -2072,6 +2090,10 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_indices
             )
 
+    if joint_query is not None:
+        from vllm.distributed.parallel_state import get_dcp_group
+
+        return get_dcp_group().all_gather(joint_query.contiguous(), dim=1)
     return topk_indices_buffer
 
 

@@ -14,7 +14,7 @@ from vllm import envs
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
@@ -350,6 +350,14 @@ def _scaled_bits(code, exp):
 
 
 @triton.jit
+def _clamp16_relu2(acc):
+    x = acc.to(tl.bfloat16).to(tl.float32)
+    clamped = (16.0 * tldevice.tanh(x * 0.0625)).to(tl.bfloat16)
+    relu = tl.maximum(0.0, clamped.to(tl.float32))
+    return (relu * relu).to(tl.bfloat16)
+
+
+@triton.jit
 def _mxfp4_gemm_subtile(
     a_ptr,
     b_ptr,
@@ -375,6 +383,7 @@ def _mxfp4_gemm_subtile(
     stride_cn: tl.constexpr,
     top_k_div: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
+    relu2_ptr,
     ROWS_0: tl.constexpr,
     ROWS_1: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -468,20 +477,20 @@ def _mxfp4_gemm_subtile(
     if MUL_ROUTED_WEIGHT:
         weight_0 = tl.load(topk_weights_ptr + token_0, mask=mask_0, other=0.0)
         acc_0 = acc_0 * weight_0[:, None]
-    tl.store(
-        c_ptr + token_0[:, None] * stride_cm + offs_cn[None, :] * stride_cn,
-        acc_0.to(c_ptr.dtype.element_ty),
-        mask=mask_0[:, None] & (offs_cn[None, :] < N),
-    )
+    offsets_0 = token_0[:, None] * stride_cm + offs_cn[None, :] * stride_cn
+    store_0 = mask_0[:, None] & (offs_cn[None, :] < N)
+    tl.store(c_ptr + offsets_0, acc_0.to(c_ptr.dtype.element_ty), mask=store_0)
+    if relu2_ptr is not None:
+        tl.store(relu2_ptr + offsets_0, _clamp16_relu2(acc_0), mask=store_0)
     if ROWS_1 > 0:
         if MUL_ROUTED_WEIGHT:
             weight_1 = tl.load(topk_weights_ptr + token_1, mask=mask_1, other=0.0)
             acc_1 = acc_1 * weight_1[:, None]
-        tl.store(
-            c_ptr + token_1[:, None] * stride_cm + offs_cn[None, :] * stride_cn,
-            acc_1.to(c_ptr.dtype.element_ty),
-            mask=mask_1[:, None] & (offs_cn[None, :] < N),
-        )
+        offsets_1 = token_1[:, None] * stride_cm + offs_cn[None, :] * stride_cn
+        store_1 = mask_1[:, None] & (offs_cn[None, :] < N)
+        tl.store(c_ptr + offsets_1, acc_1.to(c_ptr.dtype.element_ty), mask=store_1)
+        if relu2_ptr is not None:
+            tl.store(relu2_ptr + offsets_1, _clamp16_relu2(acc_1), mask=store_1)
 
 
 @triton.jit
@@ -514,6 +523,7 @@ def _fused_mxfp4_moe_gemm_adaptive_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    relu2_ptr=None,
 ):
     # Aligned expert blocks contain all valid slots before the padding.
     tl.static_assert(BLOCK_SIZE_M == 64)
@@ -574,13 +584,13 @@ def _fused_mxfp4_moe_gemm_adaptive_kernel(
     )
     if tl.load(sorted_token_ids_ptr + row_start + 32) >= num_valid_tokens:
         if tl.load(sorted_token_ids_ptr + row_start + 16) >= num_valid_tokens:
-            _mxfp4_gemm_subtile(*args, 16, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
+            _mxfp4_gemm_subtile(*args, relu2_ptr, 16, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
         else:
-            _mxfp4_gemm_subtile(*args, 32, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
+            _mxfp4_gemm_subtile(*args, relu2_ptr, 32, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
     elif tl.load(sorted_token_ids_ptr + row_start + 48) >= num_valid_tokens:
-        _mxfp4_gemm_subtile(*args, 32, 16, BLOCK_SIZE_N, BLOCK_SIZE_K)
+        _mxfp4_gemm_subtile(*args, relu2_ptr, 32, 16, BLOCK_SIZE_N, BLOCK_SIZE_K)
     else:
-        _mxfp4_gemm_subtile(*args, 64, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
+        _mxfp4_gemm_subtile(*args, relu2_ptr, 64, 0, BLOCK_SIZE_N, BLOCK_SIZE_K)
 
 
 # (N, K) per rank of the two projections the adaptive tail was prepared for:
@@ -807,6 +817,7 @@ def invoke_fused_mxfp4_moe_gemm(
     block_size_n: int = 64,
     block_size_k: int = 64,
     adaptive_tail: bool = False,
+    relu2_out: torch.Tensor | None = None,
 ) -> None:
     """Multiply every routed row by its expert's MXFP4 weights.
 
@@ -822,12 +833,25 @@ def invoke_fused_mxfp4_moe_gemm(
     c_2d = c.view(-1, N)
     a_2d = a.view(-1, K)
     flat_w = topk_weights.reshape(-1)
-    grid = (triton.cdiv(em, block_size_m) * triton.cdiv(N, block_size_n),)
+    num_warps = 4
     kernel = _fused_mxfp4_moe_gemm_kernel
     if adaptive_tail and _can_use_adaptive_tail(
         a, c, N, K, (block_size_m, block_size_n, block_size_k)
     ):
         kernel = _fused_mxfp4_moe_gemm_adaptive_kernel
+        if torch.version.hip and not envs.VLLM_BATCH_INVARIANT:
+            from vllm.platforms.rocm import on_gfx1100
+
+            if on_gfx1100() and b.size(0) == 512:
+                if N == 768 and b.stride() == (393216, 1, 768):
+                    block_size_n = block_size_k = 32
+                    num_warps = 2
+                elif N == 1024 and b.is_contiguous():
+                    block_size_k = 32
+    if relu2_out is not None:
+        assert relu2_out.is_contiguous() and relu2_out.numel() == c.numel()
+        assert kernel is _fused_mxfp4_moe_gemm_adaptive_kernel and N == 1024
+    grid = (triton.cdiv(em, block_size_m) * triton.cdiv(N, block_size_n),)
     kernel[grid](
         a_2d,
         b,
@@ -857,7 +881,8 @@ def invoke_fused_mxfp4_moe_gemm(
         BLOCK_SIZE_N=block_size_n,
         BLOCK_SIZE_K=block_size_k,
         GROUP_SIZE_M=8,
-        num_warps=4,
+        num_warps=num_warps,
+        **({"relu2_ptr": relu2_out} if relu2_out is not None else {}),
     )
 
 
