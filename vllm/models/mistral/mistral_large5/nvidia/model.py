@@ -92,6 +92,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
+    _captures_whole_forward,
     make_routed_moe_stream,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
@@ -317,7 +318,8 @@ class _PendingMixer(NamedTuple):
     main: torch.cuda.Stream
     src: torch.Tensor | None
     dst: torch.Tensor
-    reduce: bool
+    stage: str
+    shortcut: torch.Tensor | None = None
 
 
 class _MixerOverlap:
@@ -325,6 +327,9 @@ class _MixerOverlap:
         self.mlp = mlp
         self.stream = stream
         self.pipeline = False
+        self.route_key = ""
+        self.gdp = False
+        self.warm_rows: set[int] = set()
         self.pending: _PendingMixer | None = None
 
     def drain(self) -> None:
@@ -338,36 +343,112 @@ class _MixerOverlap:
         # The previous forward was interrupted before its join.
         self.join()
 
-    def check_owner(self, reduce: bool) -> None:
+    def check_owner(self, stage: str) -> None:
         if (
             self.pending is None
             or self.pending.owner() is not get_forward_context()
             or self.pending.main != torch.cuda.current_stream()
-            or self.pending.reduce != reduce
+            or self.pending.stage != stage
         ):
             raise RuntimeError("Unexpected mixer collective")
 
-    def launch(self, src: torch.Tensor, dst: torch.Tensor, reduce: bool, comm) -> None:
+    def launch(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        stage: str,
+        comm,
+        *,
+        gather: bool = False,
+        shortcut: torch.Tensor | None = None,
+    ) -> None:
         main = torch.cuda.current_stream()
         self.stream.wait_stream(main)
         # Keep main-stream buffers alive until the matching wait is enqueued.
-        self.pending = _PendingMixer(ref(get_forward_context()), main, src, dst, reduce)
+        self.pending = _PendingMixer(
+            ref(get_forward_context()), main, src, dst, stage, shortcut
+        )
         try:
-            if reduce:
-                comm.all_reduce(src, dst, stream=self.stream)
-            else:
+            if gather:
                 comm.all_gather(dst, src, stream=self.stream)
+            else:
+                comm.all_reduce(src, dst, stream=self.stream)
         except BaseException:
             self.join()
             raise
 
     def join(self) -> torch.Tensor:
         assert self.pending is not None
-        _, main, src, dst, _ = self.pending
-        if src is not None:
-            main.wait_stream(self.stream)
+        pending = self.pending
+        if pending.src is not None:
+            pending.main.wait_stream(self.stream)
         self.pending = None
-        return dst
+        return pending.dst
+
+
+def _route_fork(
+    shortcut: torch.Tensor, mixer_input: torch.Tensor, name: LayerNameType
+) -> None:
+    ctx = get_forward_context()
+    entry = ctx.no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    entry.drain()
+    rows = shortcut.size(0)
+    if not 0 < rows <= 16 or not isinstance(ctx.attn_metadata, dict):
+        return
+    metadata = ctx.attn_metadata.get(entry.route_key)
+    if getattr(metadata, "num_prefills", None) != 0:
+        return
+    if not entry.gdp:
+        decode = getattr(metadata, "decode", None)
+        if (
+            decode is None
+            or decode.requires_padding
+            or getattr(metadata, "num_decode_tokens", None) != rows
+        ):
+            return
+    comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+    capture = torch.cuda.is_current_stream_capturing()
+    if not (
+        entry.pipeline
+        and comm is not None
+        and not comm.disabled
+        and _pynccl_only()
+        and (not capture or (rows in entry.warm_rows and _captures_whole_forward()))
+    ):
+        return
+    main = torch.cuda.current_stream()
+    src = shortcut.clone()
+    dst = shortcut.new_empty((rows, entry.mlp.latent_size))
+    entry.stream.wait_stream(main)
+    entry.pending = _PendingMixer(ref(ctx), main, src, dst, "experts")
+    try:
+        with torch.cuda.stream(entry.stream):
+            inputs, logits = entry.mlp.routed_prologue(src, None)
+            dst.copy_(entry.mlp.experts(inputs, logits))
+        if not capture:
+            # Warm hipBLASLt on this stream, but overlap only in full graphs.
+            main.wait_stream(entry.stream)
+            entry.warm_rows.add(rows)
+    except BaseException:
+        entry.join()
+        raise
+
+
+def _route_fork_fake(
+    shortcut: torch.Tensor, mixer_input: torch.Tensor, name: LayerNameType
+) -> None:
+    pass
+
+
+# Order the fork before the mixer projections without writing their input.
+direct_register_custom_op(
+    op_name="ml5_route_fork",
+    op_func=_route_fork,
+    mutates_args=["mixer_input"],
+    fake_impl=_route_fork_fake,
+    tags=(torch.Tag.needs_exact_strides,),
+)
 
 
 def _mixer_routed(
@@ -381,6 +462,23 @@ def _mixer_routed(
     tp = get_tp_group()
     comm = getattr(tp.device_communicator, "pynccl_comm", None)
     side = entry.stream
+    if entry.pending is not None and entry.pending.stage == "experts":
+        entry.check_owner("experts")
+        pending = entry.pending
+        try:
+            update = tp.all_reduce(partial)
+            routed = pending.dst
+            assert comm is not None and not comm.disabled
+            # Chain the reduction after both experts and the mixer reduction.
+            # _byrow_fork joins it after the shared projection.
+            entry.launch(
+                routed, torch.empty_like(routed), "routed", comm, shortcut=pending.src
+            )
+        except BaseException:
+            if entry.pending is not None:
+                entry.join()
+            raise
+        return update, routed
     if entry.pipeline:
         entry.drain()
     if not partial.is_contiguous() or comm is None or comm.disabled:
@@ -388,7 +486,7 @@ def _mixer_routed(
         inputs, logits = mlp.routed_prologue(shortcut, None)
         return update, mlp.experts(inputs, logits)
 
-    # Only RCCL runs on the side stream. Keep expert scratch on the main stream.
+    # Without a decode fork, keep expert scratch on the main stream.
     main = torch.cuda.current_stream()
     update = torch.empty_like(partial)
     side.wait_stream(main)
@@ -407,7 +505,7 @@ def _mixer_routed(
     ):
         # Reduce across the residual update, then gather across the latent projection.
         src = routed.contiguous()
-        entry.launch(src, torch.empty_like(src), True, comm)
+        entry.launch(src, torch.empty_like(src), "routed", comm)
     return update, routed
 
 
@@ -497,20 +595,31 @@ def _byrow_fork(
     main = torch.cuda.current_stream()
     if entry.pending is None:
         a, b = _byrow(routed, x, name)
-        entry.pending = _PendingMixer(ref(ctx), main, None, b, False)
+        entry.pending = _PendingMixer(ref(ctx), main, None, b, "shared")
         return a
 
-    entry.check_owner(True)
+    entry.check_owner("routed")
     tp = get_tp_group()
+    gather = x.size(0) >= 1024
     try:
-        partial = entry.mlp.shared_experts(x.chunk(4)[tp.rank_in_group])
+        shared = entry.mlp.shared_experts
+        if gather:
+            partial = shared(x.chunk(4)[tp.rank_in_group])
+        else:
+            partial = _shared_tp(
+                x,
+                shared.w1.weight,
+                shared.w2.weight,
+                tp.rank_in_group,
+                shared.clamp_scale,
+            )
     finally:
         a = entry.join()
     assert partial.is_contiguous()
     b = torch.empty_like(x, memory_format=torch.contiguous_format)
     comm = getattr(tp.device_communicator, "pynccl_comm", None)
     assert comm is not None and not comm.disabled
-    entry.launch(partial, b, False, comm)
+    entry.launch(partial, b, "shared", comm, gather=gather)
     return a
 
 
@@ -524,7 +633,7 @@ def _byrow_join(projected: torch.Tensor, name: LayerNameType) -> torch.Tensor:
     ctx = get_forward_context()
     entry = ctx.no_compile_layers[_resolve_layer_name(name)]
     assert isinstance(entry, _MixerOverlap)
-    entry.check_owner(False)
+    entry.check_owner("shared")
     return entry.join()
 
 
@@ -641,6 +750,7 @@ class MistralLarge5DecoderLayer(nn.Module):
 
         mixer_reduce = self.routed_moe_overlap is None and not self.fuse_wide_ar
         self.mixer_overlap_name: str | None = None
+        entry = None
         if (
             mixer_stream is not None
             and mixer_reduce
@@ -684,6 +794,20 @@ class MistralLarge5DecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=mixer_reduce,
             )
+
+        self.route_early = False
+        if entry is not None and entry.pipeline:
+            if isinstance(self.self_attn, MistralGDPAttention):
+                entry.gdp = True
+                entry.route_key = self.self_attn.prefix
+                self.route_early = True
+            elif (
+                self.self_attn.indexer is not None
+                and self.self_attn.indexer.gather_query
+                and vllm_config.cache_config.block_size % 64 == 0
+            ):
+                entry.route_key = self.self_attn.indexer.k_cache.prefix
+                self.route_early = True
 
         # Populated by MistralLarge5Model to fuse this block's final write with
         # the next block's reads (or the final readout on the last block).
@@ -813,6 +937,14 @@ class MistralLarge5DecoderLayer(nn.Module):
                 quant_data,
                 quant_scale,
                 layer_name,
+            )
+
+        if self.route_early and isinstance(linear_input, torch.Tensor):
+            assert self.mixer_overlap_name is not None
+            shortcut, _ = block_input[1]
+            assert shortcut is not None
+            torch.ops.vllm.ml5_route_fork(
+                shortcut, linear_input, _encode_layer_name(self.mixer_overlap_name)
             )
 
         if isinstance(self.self_attn, MistralGDPAttention):

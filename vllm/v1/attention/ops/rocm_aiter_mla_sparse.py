@@ -766,7 +766,13 @@ def rocm_fp8_paged_mqa_logits_triton(
     ctx_per_row = not (next_n > 1 and cl.numel() == batch_size)
 
     max_blocks = block_tables.shape[1]
-    out_logits = _decode_logits_workspace(batch_size * next_n, max_model_len)
+    if ml5_rdna and batch_size * next_n <= 16:
+        # Concurrent routed experts use the shared workspace during decode.
+        out_logits = q_fp8.new_empty(
+            (batch_size * next_n, max_model_len), dtype=torch.float32
+        )
+    else:
+        out_logits = _decode_logits_workspace(batch_size * next_n, max_model_len)
 
     # Memory-bound over the KV range: split each row's keys across programs so
     # few-row / long-context launches still fill the GPU. Cap splits at the
