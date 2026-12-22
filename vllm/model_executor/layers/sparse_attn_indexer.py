@@ -140,6 +140,52 @@ def _get_direct_dcp_topk_workspace(
     )
 
 
+def _merge_dcp_packed_rocm(
+    packed: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    owned_only: bool,
+) -> None:
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+        ROW_SHARDED_MIN_ROWS,
+        select_dcp_candidates,
+    )
+
+    if (
+        dcp_world_size == 4
+        and topk_tokens == 2048
+        and packed.shape[0] >= ROW_SHARDED_MIN_ROWS
+        and packed.is_contiguous()
+        and topk_indices.is_contiguous()
+    ):
+        from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+            row_sharded_merge,
+        )
+
+        comm = get_dcp_group().device_communicator.pynccl_comm
+        if comm is not None and not comm.disabled:
+            if not hasattr(row_sharded_merge, "verified"):
+                print("Round4 row-sharded DCP", dcp_rank, packed.shape[0], flush=True)
+                row_sharded_merge.verified = True
+            # Only the exchange needs equal row counts on the four ranks.
+            pad = -packed.shape[0] % 4
+            if pad:
+                packed = torch.nn.functional.pad(
+                    packed, (0, 0, 0, pad), value=torch.iinfo(torch.int64).min
+                )
+                out = topk_indices.new_empty(packed.shape)
+            else:
+                out = topk_indices
+            row_sharded_merge(packed, out, comm, owned_only=owned_only)
+            if pad:
+                topk_indices.copy_(out[:-pad])
+            return
+    gathered = get_dcp_group().all_gather(packed, dim=1)
+    select_dcp_candidates(gathered, topk_indices)
+
+
 def _merge_dcp_topk_global(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -179,45 +225,14 @@ def _merge_dcp_topk_global(
     if current_platform.is_rocm():
         from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
             pack_dcp_candidates,
-            select_dcp_candidates,
         )
 
         packed = pack_dcp_candidates(
             logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
         )
-        if (
-            dcp_world_size == 4
-            and topk_tokens == 2048
-            and packed.shape[0] >= 256
-            and packed.is_contiguous()
-            and topk_indices.is_contiguous()
-        ):
-            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
-                row_sharded_merge,
-            )
-
-            comm = get_dcp_group().device_communicator.pynccl_comm
-            if comm is not None and not comm.disabled:
-                if not hasattr(row_sharded_merge, "verified"):
-                    print(
-                        "Round4 row-sharded DCP", dcp_rank, packed.shape[0], flush=True
-                    )
-                    row_sharded_merge.verified = True
-                # Only the exchange needs equal row counts on the four ranks.
-                pad = -packed.shape[0] % 4
-                if pad:
-                    packed = torch.nn.functional.pad(
-                        packed, (0, 0, 0, pad), value=torch.iinfo(torch.int64).min
-                    )
-                    out = topk_indices.new_empty(packed.shape)
-                else:
-                    out = topk_indices
-                row_sharded_merge(packed, out, comm, owned_only=owned_only)
-                if pad:
-                    topk_indices.copy_(out[:-pad])
-                return
-        gathered = get_dcp_group().all_gather(packed, dim=1)
-        select_dcp_candidates(gathered, topk_indices)
+        _merge_dcp_packed_rocm(
+            packed, topk_indices, topk_tokens, dcp_rank, dcp_world_size, owned_only
+        )
         return
 
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's

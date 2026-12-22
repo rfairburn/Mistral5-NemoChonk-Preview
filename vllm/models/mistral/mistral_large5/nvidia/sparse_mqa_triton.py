@@ -122,6 +122,74 @@ def _compute_bf16_tile(
 
 
 @triton.jit
+def _mark_rows(indices, counts, flags, num_rows):
+    row = tl.program_id(0)
+    start = tl.program_id(1) * 256
+    n = tl.load(counts + row)
+    if start < n:
+        col = start + tl.arange(0, 256)
+        ids = tl.load(indices + row * 2048 + col, col < n, -1)
+        tl.atomic_or(flags + ids, 1, (ids >= 0) & (ids < num_rows), sem="relaxed")
+
+
+@triton.jit
+def _stage_rows(fp8, src, flags, data, dst, step: tl.constexpr, page: tl.constexpr):
+    row = tl.program_id(0)
+    if tl.load(flags + row):
+        physical = (row // page).to(tl.int64) * step + row % page
+        k = tl.arange(0, 512)
+        val = tl.load(fp8 + physical * 528 + k)
+        tl.store(data + row * 512 + k, val.to(tl.bfloat16))
+        i = tl.arange(0, 4)
+        scale = tl.load(src + physical * 132 + 128 + i)
+        tl.store(dst + row * 4 + i, scale)
+
+
+def staged_fp8_prefill(
+    q: torch.Tensor,
+    rows: torch.Tensor,
+    workspace: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    num_rows: int,
+    page_size: int,
+    step: int,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cast selected FP8 rows once, keeping the four FP32 scales separate."""
+    assert rows.dtype == torch.uint8 and workspace.dtype == torch.bfloat16
+    assert indices.is_contiguous() and counts.is_contiguous()
+    # Per compact row: one flag, 512 unscaled BF16 values, four FP32 scales.
+    buf = workspace.view(-1)
+    flags = buf[: 2 * num_rows].view(torch.int32).zero_()
+    data = buf[2 * num_rows : 514 * num_rows].view(num_rows, 1, 512)
+    scales = buf[514 * num_rows : 522 * num_rows].view(torch.int32)
+    _mark_rows[(indices.size(0), 8)](indices, counts, flags, num_rows, num_warps=2)
+    _stage_rows[(num_rows,)](
+        rows.view(torch.float8_e4m3fn),
+        rows.view(torch.int32),
+        flags,
+        data,
+        scales,
+        step,
+        page_size,
+        num_warps=1,
+    )
+    return _run_sparse_mqa(
+        q,
+        data,
+        indices.unsqueeze(1),
+        scale,
+        None,
+        counts,
+        None,
+        1,
+        is_fp8=True,
+        scale_data=scales.view(torch.uint8),
+    )
+
+
+@triton.jit
 def _compute_fp8_tile(
     q_ptr: tl.tensor,
     kv_fp8_ptr: tl.tensor,
@@ -169,7 +237,10 @@ def _compute_fp8_tile(
         mask_kv = mask_n & (indices >= 0) & (indices < seq_kv)
         row_offs = indices.to(tl.int64) * stride_kv_token
 
-        scale_base = kv_u8_ptr + row_offs + 4 * GROUP_SIZE
+        if kv_fp8_ptr.dtype.element_ty == tl.bfloat16:
+            scale_base = kv_u8_ptr + indices.to(tl.int64) * 16
+        else:
+            scale_base = kv_u8_ptr + row_offs + 4 * GROUP_SIZE
         sk0 = tl.load(
             scale_base.to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
         )
@@ -751,6 +822,7 @@ def _run_sparse_mqa(
     num_splits: int | None,
     *,
     is_fp8: bool,
+    scale_data: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert attn_sink is None, (
         f"Triton sparse MQA does not support attn_sink, got {tuple(attn_sink.shape)}"
@@ -780,7 +852,11 @@ def _run_sparse_mqa(
             f"Expected contiguous 1D topk_length of length {s_q}, got shape "
             f"{tuple(topk_length.shape)} and strides {topk_length.stride()}"
         )
-    if is_fp8:
+    staged = scale_data is not None
+    if staged:
+        assert is_fp8 and num_splits == 1 and kv.dtype == torch.bfloat16
+        assert kv.size(2) == 2 * _HEAD_DIM and kv.is_contiguous()
+    elif is_fp8:
         assert kv.dtype == torch.uint8 and kv.shape[2] == FP8_ROW_BYTES, (
             f"Expected uint8 FP8 KV rows of {FP8_ROW_BYTES} bytes, got {kv.dtype} "
             f"{tuple(kv.shape)}"
@@ -838,8 +914,8 @@ def _run_sparse_mqa(
         if is_fp8:
             _sparse_mqa_fp8_final_kernel[grid](
                 q,
-                kv.view(torch.float8_e4m3fn),
-                kv,
+                kv if staged else kv.view(torch.float8_e4m3fn),
+                scale_data if staged else kv,
                 indices,
                 topk_len_arg,
                 out,

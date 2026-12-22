@@ -11,6 +11,7 @@ from vllm.v1.attention.backends.utils import (
 )
 
 FP8_DTYPE = current_platform.fp8_dtype()
+ROW_SHARDED_MIN_ROWS = 256
 
 
 @triton.jit
@@ -66,14 +67,22 @@ def pack_dcp_candidates(
     world_size: int,
     interleave: int,
     row_starts: torch.Tensor | None = None,
+    *,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pack each local candidate into one sortable int64 collective element."""
     assert logits.dtype == torch.float32 and indices.dtype == torch.int32
     assert 0 <= rank < world_size and interleave > 0
     invalid = torch.iinfo(torch.int64).min
-    if logits.shape[1] == 0:
-        return torch.full_like(indices, invalid, dtype=torch.int64)
-    output = torch.empty(indices.shape, dtype=torch.int64, device=indices.device)
+    if output is None:
+        if logits.shape[1] == 0:
+            return torch.full_like(indices, invalid, dtype=torch.int64)
+        output = torch.empty(indices.shape, dtype=torch.int64, device=indices.device)
+    else:
+        assert output.shape == indices.shape and output.is_contiguous()
+        assert output.device == indices.device and output.dtype == torch.int64
+        if logits.shape[1] == 0:
+            return output.fill_(invalid)
     if output.numel() == 0:
         return output
     _pack_candidates_kernel[(triton.cdiv(output.numel(), 256),)](

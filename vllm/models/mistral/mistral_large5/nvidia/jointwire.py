@@ -1,14 +1,78 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exchange DCP4 decode candidates and BF16 queries in one all-gather."""
+"""DCP4 exchange of Mistral indexer candidates and BF16 attention queries."""
+
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+    ROW_SHARDED_MIN_ROWS,
     select_dcp_candidates,
 )
 from vllm.triton_utils import tl, triton
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerPrefillChunkMetadata,
+    )
+
+
+def merge_prefill_candidates(
+    packed: torch.Tensor,
+    indices: torch.Tensor,
+    chunks: list["DeepseekV32IndexerPrefillChunkMetadata"],
+    rank: int,
+) -> None:
+    """Batch adjacent row-sharded merges without changing small-chunk selection."""
+    from vllm.model_executor.layers.sparse_attn_indexer import _merge_dcp_packed_rocm
+
+    pos = 0
+    while pos < len(chunks):
+        start, end = chunks[pos].token_start, chunks[pos].token_end
+        pos += 1
+        if end - start >= ROW_SHARDED_MIN_ROWS:
+            while pos < len(chunks):
+                c = chunks[pos]
+                if (
+                    c.token_start != end
+                    or c.token_end - c.token_start < ROW_SHARDED_MIN_ROWS
+                ):
+                    break
+                end = c.token_end
+                pos += 1
+        _merge_dcp_packed_rocm(
+            packed[start:end], indices[start:end], 2048, rank, 4, True
+        )
+
+
+@contextmanager
+def prefill_query_gather(
+    query: torch.Tensor,
+) -> Generator[torch.Tensor | None, None, None]:
+    """Gather the query while the indexer scores local keys."""
+    from vllm.utils.torch_utils import aux_stream
+
+    comm = getattr(get_dcp_group().device_communicator, "pynccl_comm", None)
+    if comm is None or comm.disabled or torch.cuda.is_current_stream_capturing():
+        yield None
+        return
+    side = aux_stream()
+    if side is None:
+        yield None
+        return
+    src = query.contiguous()
+    dst = query.new_empty((4, *src.shape))
+    main = torch.cuda.current_stream()
+    side.wait_stream(main)
+    try:
+        comm.all_gather(dst, src, stream=side)
+        yield dst
+    finally:
+        main.wait_stream(side)
 
 
 @triton.jit

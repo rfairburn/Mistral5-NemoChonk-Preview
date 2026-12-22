@@ -49,6 +49,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     write_fp8_rows,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+    staged_fp8_prefill,
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
@@ -672,6 +673,32 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         )
         if query.size(1) == self.num_heads:
             query = self.dcp_manager.query_gather(query.contiguous())
+        stage_rows = 0
+        if (
+            2048 <= query.size(0) <= 8192
+            and self.kernel is triton_sparse_mqa_fp8_fwd
+            and self.dcp_world_size == 4
+            and query.shape[1:] == (16, 256)
+            and topk_indices.size(1) == 2048
+            and rows.is_contiguous()
+            and rows.size(1) == FP8_ROW_BYTES
+            and block_stride_rows >= page_size
+            and current_platform.is_rocm()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from vllm import envs
+            from vllm.platforms.rocm import on_gfx1100
+
+            # Cache pages can be separated by other layers' data.
+            blocks = (rows.size(0) - page_size) // block_stride_rows + 1
+            capacity = blocks * page_size
+            if (
+                on_gfx1100()
+                and not envs.VLLM_BATCH_INVARIANT
+                and 0 < capacity <= 524288
+                and 522 * capacity <= self.workspace_spec[0][0] * 512
+            ):
+                stage_rows = capacity
         local_indices, valid_counts = triton_filter_and_convert_dcp_index(
             token_to_req,
             block_table,
@@ -680,18 +707,34 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             dcp_rank=self.dcp_rank,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             BLOCK_SIZE=page_size,
-            BLOCK_STRIDE_ROWS=block_stride_rows,
+            BLOCK_STRIDE_ROWS=page_size if stage_rows else block_stride_rows,
             NUM_TOPK_TOKENS=topk_indices.shape[1],
             return_valid_counts=True,
         )
-        out, _, lse = self.kernel(
-            query,
-            rows.unsqueeze(1),
-            local_indices.unsqueeze(1),
-            self.scale,
-            None,
-            valid_counts,
-        )
+        if stage_rows:
+            (workspace,) = current_workspace_manager().get_simultaneous(
+                self.workspace_spec
+            )
+            out, _, lse = staged_fp8_prefill(
+                query,
+                rows,
+                workspace,
+                local_indices,
+                valid_counts,
+                stage_rows,
+                page_size,
+                block_stride_rows,
+                self.scale,
+            )
+        else:
+            out, _, lse = self.kernel(
+                query,
+                rows.unsqueeze(1),
+                local_indices.unsqueeze(1),
+                self.scale,
+                None,
+                valid_counts,
+            )
         # Rows where this rank owns none of the top-k get LSE +inf and output 0
         # from the kernel; every DCP combine reads +inf as -inf (weight 0).
         # No empty-shard mask (seq_lens/query_start_loc): the +inf LSE already
