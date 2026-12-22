@@ -27,7 +27,7 @@ from transformers import PreTrainedConfig
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tp_group,
@@ -320,6 +320,7 @@ class _PendingMixer(NamedTuple):
     dst: torch.Tensor
     stage: str
     shortcut: torch.Tensor | None = None
+    events: tuple[torch.cuda.Event, ...] = ()
 
 
 class _MixerOverlap:
@@ -360,6 +361,7 @@ class _MixerOverlap:
         comm,
         *,
         gather: bool = False,
+        striped: bool = False,
         shortcut: torch.Tensor | None = None,
     ) -> None:
         main = torch.cuda.current_stream()
@@ -369,7 +371,14 @@ class _MixerOverlap:
             ref(get_forward_context()), main, src, dst, stage, shortcut
         )
         try:
-            if gather:
+            if striped:
+                assert gather and src.size(0) == 2016 and dst.size(0) == 8064
+                events = []
+                for out, send in zip(dst.chunk(4), src.chunk(4), strict=True):
+                    comm.all_gather(out, send, stream=self.stream)
+                    events.append(self.stream.record_event())
+                self.pending = self.pending._replace(events=tuple(events))
+            elif gather:
                 comm.all_gather(dst, src, stream=self.stream)
             else:
                 comm.all_reduce(src, dst, stream=self.stream)
@@ -499,11 +508,10 @@ def _mixer_routed(
     if (
         entry.pipeline
         and routed.size(0) >= 1024
-        and routed.size(0) % 4 == 0
         and _pynccl_only()
         and not torch.cuda.is_current_stream_capturing()
     ):
-        # Reduce across the residual update, then gather across the latent projection.
+        # Overlap the routed reduction with the residual read and shared projection.
         src = routed.contiguous()
         entry.launch(src, torch.empty_like(src), "routed", comm)
     return update, routed
@@ -589,6 +597,12 @@ def _byrow(
 def _byrow_fork(
     routed: torch.Tensor, x: torch.Tensor, name: LayerNameType
 ) -> torch.Tensor:
+    return _fork_shared(routed, x, name, striped=False)
+
+
+def _fork_shared(
+    routed: torch.Tensor, x: torch.Tensor, name: LayerNameType, *, striped: bool
+) -> torch.Tensor:
     ctx = get_forward_context()
     entry = ctx.no_compile_layers[_resolve_layer_name(name)]
     assert isinstance(entry, _MixerOverlap)
@@ -600,11 +614,12 @@ def _byrow_fork(
 
     entry.check_owner("routed")
     tp = get_tp_group()
-    gather = x.size(0) >= 1024
+    # Uneven mixed-prefill batches keep the TP split and reduce instead.
+    gather = routed.size(0) >= 1024 and routed.size(0) % 4 == 0
     try:
         shared = entry.mlp.shared_experts
         if gather:
-            partial = shared(x.chunk(4)[tp.rank_in_group])
+            partial = shared(x if striped else x.chunk(4)[tp.rank_in_group])
         else:
             partial = _shared_tp(
                 x,
@@ -616,10 +631,10 @@ def _byrow_fork(
     finally:
         a = entry.join()
     assert partial.is_contiguous()
-    b = torch.empty_like(x, memory_format=torch.contiguous_format)
+    b = x.new_empty((routed.size(0), x.size(1)))
     comm = getattr(tp.device_communicator, "pynccl_comm", None)
     assert comm is not None and not comm.disabled
-    entry.launch(partial, b, "shared", comm, gather=gather)
+    entry.launch(partial, b, "shared", comm, gather=gather, striped=striped)
     return a
 
 
@@ -646,6 +661,92 @@ direct_register_custom_op(
 )
 direct_register_custom_op(
     op_name="ml5_byrow_join", op_func=_byrow_join, fake_impl=_byrow_join_fake
+)
+
+
+def _prepare_ffn(
+    routed: torch.Tensor,
+    streams: torch.Tensor,
+    mixer: torch.Tensor,
+    weights: list[torch.Tensor],
+    name: LayerNameType,
+) -> torch.Tensor:
+    from .rdna_handoff import read_ffn
+
+    entry = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    if entry.pending is not None:
+        entry.check_owner("routed")
+    striped = (
+        entry.pending is not None
+        and mixer.size(0) == 8064
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if striped:
+        # Keep exactly the same contiguous shared-expert GEMM on each rank.
+        rank = get_tp_group().rank_in_group
+        streams = streams.chunk(4)[rank]
+        mixer = mixer.chunk(4)[rank]
+    try:
+        x = read_ffn(streams, mixer, weights)
+    except BaseException:
+        if entry.pending is not None:
+            entry.join()
+        raise
+    return _fork_shared(routed, x, name, striped=striped)
+
+
+def _project_gdp(
+    routed: torch.Tensor,
+    streams: torch.Tensor,
+    mixer: torch.Tensor,
+    weights: list[torch.Tensor],
+    name: LayerNameType,
+    next_route: LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from .rdna_handoff import read_gdp
+
+    entry = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    assert isinstance(entry, _MixerOverlap)
+    entry.check_owner("shared")
+    pending = entry.pending
+    assert pending is not None
+    if pending.events:
+        try:
+            outputs = read_gdp(
+                streams, mixer, routed, pending.dst, weights, pending.events
+            )
+        finally:
+            entry.join()
+    else:
+        outputs = read_gdp(streams, mixer, routed, entry.join(), weights, ())
+    updated, normed, shortcut, projection = outputs
+    if _resolve_layer_name(next_route):
+        _route_fork(shortcut, normed, next_route)
+    if projection is None:
+        projection = torch.ops.vllm.rocm_unquantized_gemm(normed, weights[6], None)
+    return updated, normed, shortcut, projection
+
+
+def _prepare_ffn_fake(routed, streams, mixer, weights, name):
+    return torch.empty_like(routed)
+
+
+def _project_gdp_fake(routed, streams, mixer, weights, name, next_route):
+    rows = mixer.size(0)
+    return (
+        torch.empty_like(streams),
+        torch.empty_like(mixer),
+        mixer.new_empty((rows if len(weights) == 9 else 0, 3072)),
+        mixer.new_empty((rows, 4608)),
+    )
+
+
+direct_register_custom_op(
+    op_name="ml5_prepare_ffn", op_func=_prepare_ffn, fake_impl=_prepare_ffn_fake
+)
+direct_register_custom_op(
+    op_name="ml5_project_gdp", op_func=_project_gdp, fake_impl=_project_gdp_fake
 )
 
 
@@ -795,6 +896,9 @@ class MistralLarge5DecoderLayer(nn.Module):
                 reduce_results=mixer_reduce,
             )
 
+        self.to_gdp = False
+        self.projected = False
+        self.next_route = ""
         self.route_early = False
         if entry is not None and entry.pipeline:
             if isinstance(self.self_attn, MistralGDPAttention):
@@ -939,7 +1043,12 @@ class MistralLarge5DecoderLayer(nn.Module):
                 layer_name,
             )
 
-        if self.route_early and isinstance(linear_input, torch.Tensor):
+        projected = self.projected and torch.compiler.is_compiling() and not sp_residual
+        if (
+            not projected
+            and self.route_early
+            and isinstance(linear_input, torch.Tensor)
+        ):
             assert self.mixer_overlap_name is not None
             shortcut, _ = block_input[1]
             assert shortcut is not None
@@ -949,9 +1058,13 @@ class MistralLarge5DecoderLayer(nn.Module):
 
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
-            mixer_output = self.self_attn(
-                positions, normed, qkv_gate_input=linear_input
-            )
+            if projected:
+                assert isinstance(linear_input, torch.Tensor)
+                mixer_output = self.self_attn.forward_projected(normed, linear_input)
+            else:
+                mixer_output = self.self_attn(
+                    positions, normed, qkv_gate_input=linear_input
+                )
         else:
             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
 
@@ -963,6 +1076,46 @@ class MistralLarge5DecoderLayer(nn.Module):
             mixer_output, early_routed = torch.ops.vllm.ml5_mixer_routed(
                 mixer_output, shortcut, _encode_layer_name(self.mixer_overlap_name)
             )
+
+        if self.to_gdp and torch.compiler.is_compiling() and not sp_residual:
+            assert early_routed is not None and self.next_wide_reads is not None
+            assert isinstance(self.mlp, MistralLatentMoE)
+            assert self.mixer_overlap_name is not None
+            name = _encode_layer_name(self.mixer_overlap_name)
+            attn = self.attention_wide_residual
+            ffn = self.ffn_wide_residual
+            assert ffn is not None and self.post_attention_layernorm is not None
+            writes = [attn.retention_logit, attn.write_logit]
+            reduced = torch.ops.vllm.ml5_prepare_ffn(
+                early_routed,
+                residual_streams,
+                mixer_output,
+                writes + [ffn.read_logit, self.post_attention_layernorm.weight],
+                name,
+            )
+            routed = self.mlp.routed_epilogue(reduced, reduced=True)
+            first, *other = self.next_wide_reads()
+            assert isinstance(first.linear, LinearBase)
+            weights = writes + [
+                ffn.retention_logit,
+                ffn.write_logit,
+                first.readout.read_logit,
+                first.norm.weight,
+                first.linear.weight,
+            ]
+            if other:
+                weights.extend([other[0].readout.read_logit, other[0].norm.weight])
+            streams, mix, shortcut, qkv = torch.ops.vllm.ml5_project_gdp(
+                routed,
+                residual_streams,
+                mixer_output,
+                weights,
+                name,
+                _encode_layer_name(self.next_route),
+            )
+            if not other:
+                return streams, ((mix, qkv),)
+            return streams, ((mix, qkv), (shortcut, shortcut))
 
         connection = self.attention_wide_residual
         update = (
@@ -1242,6 +1395,23 @@ class MistralLarge5Model(nn.Module):
             cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
             cur_layer.next_wide_reads = next_layer.input_reads
+            gdp = next_layer.self_attn
+            if (
+                cur_layer.overlap_gather
+                and self.num_residual_streams == 3
+                and not self.residual_in_fp32
+                and config.rms_norm_eps == 1e-5
+                and config.wide_residual_max_forget == 0.1
+                and not envs.VLLM_BATCH_INVARIANT
+                and vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+                and vllm_config.compilation_config.backend == "inductor"
+                and isinstance(gdp, MistralGDPAttention)
+                and isinstance(gdp.wqkv_gate.quant_method, UnquantizedLinearMethod)
+                and gdp.wqkv_gate.weight.shape == (4608, 3072)
+            ):
+                cur_layer.to_gdp = True
+                cur_layer.next_route = next_layer.mixer_overlap_name or ""
+                next_layer.projected = True
         if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
             last_layer = cast(
                 MistralLarge5DecoderLayer, self.layers[self.end_layer - 1]

@@ -1523,6 +1523,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         hidden_states, or the same tensor pre-quantized."""
         del positions
         qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        return self.forward_projected(hidden_states, qkv_gate)
+
+    def forward_projected(
+        self, hidden_states: torch.Tensor, qkv_gate: torch.Tensor
+    ) -> torch.Tensor:
+        """Consume a QKV/gate projection already computed during the shared gather."""
         mixed_qkv, gate = qkv_gate.split(
             [
                 (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
