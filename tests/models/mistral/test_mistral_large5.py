@@ -844,6 +844,40 @@ def test_ml5_clamped_relu2_flashinfer_activation_type():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize(
+    "rows,cut", [(8067, 12394496), (8070, 12398592), (8073, 12402688)]
+)
+def test_ml5_mixed_shared_ring(rows: int, cut: int):
+    """RCCL restarts at each channel and rounds after each rank's addition."""
+    from vllm.models.mistral.mistral_large5.nvidia.rdna_handoff import _combine
+
+    values = torch.tensor(
+        [
+            [238, -197, -0.0, 0],
+            [172, 117, -0.0, 0],
+            [103, 232, -0.0, 0],
+            [-99, 222, -0.0, 0],
+        ],
+        dtype=torch.bfloat16,
+    )
+    # The latest contributor's quiet NaN payload wins.
+    values.view(torch.int16)[:, 3] = torch.arange(0x7FC1, 0x7FC5, dtype=torch.int16)
+    parts = values.cuda()[:, None, :].expand(4, 2048 * 3072 // 4, 4).contiguous()
+    actual = torch.cat([_combine(parts, rank, rows) for rank in range(4)])[:rows]
+    expected = torch.empty_like(actual).view(-1, 4)
+    start = 0
+    for length in (cut, rows * 3072 - cut):
+        for chunk in (1 << 20, 1 << 20, (length - (1 << 23)) // 4):
+            for rank in range(4):
+                a, b, c, d = values.roll(-rank - 1, 0)
+                result = ((a + b) + c) + d
+                result[3] = d[3]
+                expected[start : start + chunk // 4].copy_(result)
+                start += chunk // 4
+    assert torch.equal(actual.view(-1, 4).view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_online_mxfp4_quantize_streams_cpu_staged_experts():
     """CPU-staged experts quantize on the accelerator, one expert at a time, to
     the same values as experts already on it."""

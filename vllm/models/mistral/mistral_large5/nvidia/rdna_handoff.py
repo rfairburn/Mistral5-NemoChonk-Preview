@@ -18,12 +18,72 @@ def _channel_start(rows: int) -> int:
     return ((rows * 1536 + 4095) // 4096) * 4096
 
 
+@triton.jit
+def _add_bf16(x, y):
+    # Match RCCL's float add and HIP BF16 rounding, including NaN payloads.
+    bits = (x + y).to(tl.uint32, bitcast=True)
+    finite = (bits & 0x7F800000) != 0x7F800000
+    rounded = bits + 32767 + ((bits >> 16) & 1)
+    high = tl.where(finite, rounded, bits) >> 16
+    raw = x.to(tl.uint32, bitcast=True) >> 16
+    high = tl.where((raw & 0x7FFF) > 0x7F80, raw | 64, high)
+    return high.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _ring_sum(Parts, Output, rank, rows, cut, stride):
+    i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    pos = rank * (2048 * 3072) + i
+    offset = tl.where(pos < cut, pos, pos - cut)
+    # Each channel ends with four equal chunks after two full SIMPLE loops.
+    prefix: tl.constexpr = 1 << 23
+    tail = tl.where(pos < cut, cut, rows * 3072 - cut) - prefix
+    phase = tl.where(offset < prefix, offset >> 20, (offset - prefix) // (tail // 4))
+    acc = tl.load(Parts + ((phase + 1) & 3) * stride + i)
+    for j in tl.static_range(2, 5):
+        x = tl.load(Parts + ((phase + j) & 3) * stride + i)
+        acc = _add_bf16(x.to(tl.float32), acc.to(tl.float32))
+    tl.store(Output + i, acc)
+
+
+def _combine(parts: torch.Tensor, rank: int, rows: int) -> torch.Tensor:
+    result = parts.new_empty((2048, 3072))
+    _ring_sum[(result.numel() // 1024,)](
+        parts, result, rank, rows, _channel_start(rows), parts.stride(0), num_warps=4
+    )
+    return result
+
+
+def local_shared(x: torch.Tensor, shared, rank: int) -> torch.Tensor:
+    """Evaluate all four TP partials on one contiguous owner interval."""
+    local = x[rank * 2048 : (rank + 1) * 2048]
+    if local.size(0) < 2048:
+        local = torch.nn.functional.pad(local, (0, 0, 0, 2048 - local.size(0)))
+    up = shared.w1.weight.view(4, 1024, 3072)
+    down = shared.w2.weight.chunk(4, dim=1)
+    y = torch.bmm(local.expand(4, -1, -1), up.mT)
+    h = torch.ops.vllm.mistral_large5_clamped_relu2(y, shared.clamp_scale)
+    # Keep the full-height GEMM's accumulation order on gfx1100.
+    h = torch.nn.functional.pad(h, (0, 0, 0, 512))
+    parts = x.new_empty((4, 2560, 3072))
+    for j in range(4):
+        torch.mm(h[j], down[j].t(), out=parts[j])
+    return _combine(parts, rank, x.size(0))
+
+
+def _project_stripe(normed, projection, qkv, j, stride):
+    x = normed.view(4, 4, stride, 3072)[:, j]
+    dst = qkv.view(4, 4, stride, 4608)[:, j]
+    torch.bmm(x, projection.t().expand(4, -1, -1), out=dst)
+
+
 class MixedReduction:
     """Validate the two-channel split once on the model's profile run."""
 
     def __init__(self) -> None:
         self.tested = False
         self.ready = None
+        self.local = False
 
     @staticmethod
     def reduce(
@@ -66,18 +126,79 @@ class MixedReduction:
                 (132, 245, -54, -229),
                 (-228, 182, 203, 81),
             )
-            x = torch.empty(
-                (max(_MIXED_ROWS), 3072), device=comm.device, dtype=torch.bfloat16
-            )
+            x = torch.empty((8192, 3072), device=comm.device, dtype=torch.bfloat16)
             full, split = torch.empty_like(x), torch.empty_like(x)
+            local_bad = torch.zeros_like(bad)
+            parts = x.view(4, 2048, 3072)
             for rows in _MIXED_ROWS:
                 for values in probes:
                     src = x[:rows].fill_(values[comm.rank])
                     comm.all_reduce(src, full[:rows], stream=side)
                     self.reduce(comm, src, split[:rows])
                     bad.add_((full[:rows] != split[:rows]).any())
+                    for part, value in zip(parts, values, strict=True):
+                        part.fill_(value)
+                    result = _combine(parts, comm.rank, rows)
+                    ref = full[:rows][comm.rank * 2048 : (comm.rank + 1) * 2048]
+                    local_bad.add_((result[: len(ref)] != ref).any())
             if not comm.all_reduce(bad, stream=side).item():
                 self.ready = (comm, comm.comm, side)
+                self.local = not comm.all_reduce(local_bad, stream=side).item()
+
+    def check_layer(self, shared, projection: torch.Tensor) -> bool:
+        """Check replication and GEMM plans during the profile run only."""
+        from .model import _shared_tp
+
+        assert self.ready is not None
+        comm = self.ready[0]
+        w1, w2 = shared.w1.weight, shared.w2.weight
+        ok = (
+            w1.shape == (4096, 3072)
+            and w2.shape == (3072, 4096)
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and w1.dtype == w2.dtype == projection.dtype == torch.bfloat16
+            and projection.shape == (4608, 3072)
+            and projection.stride() == (3136, 1)
+            and shared.clamp_scale == 16.0
+        )
+        bad = torch.full((1,), int(not ok), dtype=torch.int32, device=comm.device)
+        if comm.all_reduce(bad).item():
+            return False
+
+        def compare(a, b):
+            bad.add_((a.view(torch.int16) != b.view(torch.int16)).any())
+
+        for weight in (w1, w2):
+            replica = torch.empty_like(weight)
+            comm.all_gather(replica, weight.chunk(4)[comm.rank])
+            compare(replica, weight)
+        del replica
+
+        gen = torch.Generator(device=comm.device).manual_seed(0)
+        x = w1.new_empty((8192, 3072)).normal_(generator=gen)
+        qkv = x.new_empty((8192, 4608))
+        for j in range(4):
+            _project_stripe(x, projection, qkv, j, 512)
+        for rows in _MIXED_ROWS:
+            compare(
+                qkv[:rows],
+                torch.ops.vllm.rocm_unquantized_gemm(x[:rows], projection, None),
+            )
+        del qkv
+        for rows in _MIXED_ROWS:
+            partial = _shared_tp(x[:rows], w1, w2, comm.rank, shared.clamp_scale)
+            ref = comm.all_reduce(partial)
+            local = local_shared(x[:rows], shared, comm.rank)
+            for j, send in enumerate(local.chunk(4)):
+                stripe = torch.empty_like(local)
+                comm.all_gather(stripe, send)
+                for rank, block in enumerate(stripe.chunk(4)):
+                    start = rank * 2048 + j * 512
+                    valid = ref[start : start + 512]
+                    compare(block[: len(valid)], valid)
+            del partial, ref, valid
+        return not comm.all_reduce(bad).item()
 
     def supports(self, comm, side: torch.cuda.Stream, src: torch.Tensor) -> bool:
         return (
@@ -250,7 +371,11 @@ def read_gdp(
     rows = mixer.size(0)
     updated = torch.empty_like(streams)
     shortcut = mixer.new_empty((rows if dual else 0, 3072))
-    normed = torch.empty_like(mixer)
+    padded = shared.size(0)
+    normed = mixer.new_empty((padded, 3072))
+    if padded != rows:
+        assert len(events) == 4 and padded == 8192 and rows in _MIXED_ROWS
+        normed[rows:].zero_()
     # With a shortcut the compiled pair reads it first, then the mixer.
     if dual:
         reads = (weights[7], read, weights[8], gain, shortcut, normed)
@@ -293,10 +418,10 @@ def read_gdp(
         return updated, normed, shortcut, qkv
     qkv = None
     if events:
-        assert len(events) == 4 and rows == 8064
-        qkv = mixer.new_empty((rows, 4608))
+        assert len(events) == 4 and (rows == 8064 or padded != rows)
+        qkv = mixer.new_empty((padded, 4608))
     parts = len(events) or 1
-    count = rows // parts
+    count = padded // parts
     stride = count // 4 if events else 0
     for j in range(parts):
         if not count:
@@ -304,7 +429,9 @@ def read_gdp(
         if events:
             events[j].wait()
         tile = shared.narrow(0, j * count, count)
-        _wide_read[(count,)](
+        # Only the last stripe of the last owner can contain padding.
+        valid = count if j + 1 < parts else rows - j * count
+        _wide_read[(valid,)](
             streams,
             r0,
             mixer,
@@ -324,7 +451,8 @@ def read_gdp(
         )
         if qkv is not None:
             # One batched GEMM writes four disjoint slices without a repack.
-            x = normed.view(4, 4, stride, 3072)[:, j]
-            dst = qkv.view(4, 4, stride, 4608)[:, j]
-            torch.bmm(x, projection.t().expand(4, -1, -1), out=dst)
+            _project_stripe(normed, projection, qkv, j, stride)
+    if padded != rows:
+        assert qkv is not None
+        return updated, normed[:rows], shortcut, qkv[:rows]
     return updated, normed, shortcut, qkv

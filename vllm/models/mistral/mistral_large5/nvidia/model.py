@@ -331,6 +331,7 @@ class _MixerOverlap:
         self.mlp = mlp
         self.stream = stream
         self.mixed: MixedReduction | None = None
+        self.local_shared: bool | None = None
         self.pipeline = False
         self.route_key = ""
         self.gdp = False
@@ -382,7 +383,10 @@ class _MixerOverlap:
                     ready = self.mixed.reduce(comm, src, dst)
                 self.pending = self.pending._replace(events=ready)
             elif striped:
-                assert gather and src.size(0) == 2016 and dst.size(0) == 8064
+                assert gather and (src.size(0), dst.size(0)) in (
+                    (2016, 8064),
+                    (2048, 8192),
+                )
                 events = []
                 for out, send in zip(dst.chunk(4), src.chunk(4), strict=True):
                     comm.all_gather(out, send, stream=self.stream)
@@ -629,11 +633,25 @@ def _fork_shared(
 
     entry.check_owner("routed")
     tp = get_tp_group()
-    # Uneven mixed-prefill batches keep the TP split and reduce instead.
-    gather = routed.size(0) >= 1024 and routed.size(0) % 4 == 0
+    rows = routed.size(0)
+    gather = rows >= 1024 and rows % 4 == 0
+    plan = entry.mixed if gdp else None
     try:
+        comm = getattr(tp.device_communicator, "pynccl_comm", None)
+        assert comm is not None and not comm.disabled
         shared = entry.mlp.shared_experts
-        if gather:
+        if (
+            entry.local_shared
+            and plan is not None
+            and plan.local
+            and plan.supports(comm, entry.stream, x)
+        ):
+            from .rdna_handoff import local_shared
+
+            partial = local_shared(x, shared, tp.rank_in_group)
+            gather = striped = True
+            rows = 8192
+        elif gather:
             partial = shared(x if striped else x.chunk(4)[tp.rank_in_group])
         else:
             partial = _shared_tp(
@@ -646,13 +664,10 @@ def _fork_shared(
     finally:
         a = entry.join()
     assert partial.is_contiguous()
-    b = x.new_empty((routed.size(0), x.size(1)))
-    comm = getattr(tp.device_communicator, "pynccl_comm", None)
-    assert comm is not None and not comm.disabled
+    b = x.new_empty((rows, x.size(1)))
     mixed = False
-    if gdp and entry.mixed is not None and routed.size(0) >= 1024:
-        plan = entry.mixed
-        if not plan.tested and ctx.attn_metadata is None and routed.size(0) == 8192:
+    if plan is not None and rows >= 1024:
+        if not plan.tested and ctx.attn_metadata is None and rows == 8192:
             plan.calibrate(comm, entry.stream)
         mixed = not gather and plan.supports(comm, entry.stream, partial)
     entry.launch(
@@ -742,7 +757,19 @@ def _project_gdp(
         finally:
             entry.join()
     else:
-        outputs = read_gdp(streams, mixer, routed, entry.join(), weights, ())
+        shared = entry.join()
+        if (
+            mixer.size(0) == 8192
+            and entry.local_shared is None
+            and entry.mixed is not None
+            and entry.mixed.local
+            and get_forward_context().attn_metadata is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            entry.local_shared = entry.mixed.check_layer(
+                entry.mlp.shared_experts, weights[6]
+            )
+        outputs = read_gdp(streams, mixer, routed, shared, weights, ())
     updated, normed, shortcut, projection = outputs
     if _resolve_layer_name(next_route):
         _route_fork(shortcut, normed, next_route)
@@ -1442,6 +1469,18 @@ class MistralLarge5Model(nn.Module):
                 entry = context[cur_layer.mixer_overlap_name]
                 assert isinstance(entry, _MixerOverlap)
                 entry.mixed = mixed
+                cfg = vllm_config.model_config
+                mm = cfg.multimodal_config
+                if (
+                    cfg.enable_prompt_embeds
+                    or cfg.enable_sleep_mode
+                    or vllm_config.weight_transfer_config is not None
+                    or (
+                        mm is not None
+                        and (mm.enable_mm_embeds or mm.mm_encoder_tp_mode != "weights")
+                    )
+                ):
+                    entry.local_shared = False
                 cur_layer.to_gdp = True
                 cur_layer.next_route = next_layer.mixer_overlap_name or ""
                 next_layer.projected = True
@@ -1453,6 +1492,7 @@ class MistralLarge5Model(nn.Module):
                 WideRead(self.wide_residual_readout, self.norm),
             )
 
+        self.mixed_reduction = mixed
         self.sp_residual = make_sp_residual(vllm_config, self)
 
         self.make_empty_intermediate_tensors = (
@@ -1901,6 +1941,9 @@ class MistralLarge5ForCausalLM(
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Reloaded weights have not passed the profile-time GEMM checks.
+        if self.model.mixed_reduction is not None:
+            self.model.mixed_reduction.local = False
         loader = AutoWeightsLoader(self)
         return loader.load_weights(
             self._prepare_weights(weights),
