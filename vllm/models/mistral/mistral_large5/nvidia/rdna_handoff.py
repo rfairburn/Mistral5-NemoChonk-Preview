@@ -92,17 +92,98 @@ def _project_stripe(normed, projection, qkv, j, stride):
     torch.bmm(x, projection.t().expand(4, -1, -1), out=dst)
 
 
+@triton.jit
+def _solo_sum(parts, result):
+    pid = tl.program_id(0)
+    i = pid * 256 + tl.arange(0, 256)
+    # One RCCL ring loop: four chunks of 2304 BF16 elements.
+    first = pid // 9 + 1
+    y = tl.load(parts + (first & 3) * 9216 + i)
+    for j in tl.static_range(1, 4):
+        x = tl.load(parts + ((first + j) & 3) * 9216 + i)
+        y = _add_bf16(x.to(tl.float32), y.to(tl.float32))
+    tl.store(result + i, y)
+
+
+class SoloReduction:
+    """Gather and sum three-row TP partials in the calibrated RCCL order."""
+
+    def __init__(self) -> None:
+        self.ready = None
+
+    @staticmethod
+    def reduce(comm, src: torch.Tensor, dst: torch.Tensor) -> None:
+        assert src.shape == dst.shape == (3, 3072)
+        assert src.dtype == dst.dtype == torch.bfloat16
+        assert src.is_contiguous() and dst.is_contiguous()
+        parts = src.new_empty((4, 3, 3072))
+        comm.all_gather(parts, src)
+        _solo_sum[(36,)](parts, dst, num_warps=4)
+
+    def calibrate(self, comm, side: torch.cuda.Stream) -> None:
+        from .model import _pynccl_only
+
+        bad = torch.full(
+            (1,),
+            int(not _pynccl_only() or comm.rank != get_tp_group().rank_in_group),
+            device=comm.device,
+            dtype=torch.int32,
+        )
+        if comm.all_reduce(bad).item():
+            return
+        main = current_stream()
+        for stream in (main, side):
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                x = torch.empty((3, 3072), device=comm.device, dtype=torch.bfloat16)
+                dst = torch.empty_like(x)
+                for values in _PROBES:
+                    x.fill_(values[comm.rank])
+                    ref = comm.all_reduce(x)
+                    self.reduce(comm, x, dst)
+                    bad.add_((dst.view(torch.int16) != ref.view(torch.int16)).any())
+            main.wait_stream(stream)
+        if not comm.all_reduce(bad).item():
+            self.ready = (comm, comm.comm)
+
+    def supports(self, comm, x: torch.Tensor, width: int = 3072) -> bool:
+        if x.size(0) != 3:
+            return False
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+
+        from .model import _pynccl_only
+        from .routed_moe_overlap import _captures_whole_forward
+
+        return (
+            self.ready is not None
+            and self.ready[0] is comm
+            and not comm.disabled
+            and self.ready[1] is comm.comm
+            and not comm._stream_comms
+            and x.shape == (3, width)
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and _captures_whole_forward()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            and _pynccl_only()
+        )
+
+
 class GDPOutput:
     """Gather narrow GDP inputs instead of reducing the projected outputs."""
 
     def __init__(self) -> None:
         self.tested = False
         self.ready = None
+        self.solo: SoloReduction | None = None
         self.weights: dict[str, torch.Tensor | None] = {}
 
     def invalidate(self) -> None:
         self.weights.clear()
         self.ready = None
+        if self.solo is not None:
+            self.solo.ready = None
 
     @staticmethod
     def _partials(x, weight, comm):
@@ -171,6 +252,19 @@ class GDPOutput:
 
     def project(self, layer, x: torch.Tensor, profile: bool) -> torch.Tensor | None:
         m = x.size(0)
+        if (
+            m == 3
+            and self.solo is not None
+            and self.weights.get(layer.prefix) is not None
+        ):
+            comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+            if not self.solo.supports(comm, x, width=384):
+                return None
+            proj = layer.o_proj
+            partial = proj.quant_method.apply(proj, x, bias=None)
+            result = torch.empty_like(partial)
+            self.solo.reduce(comm, partial, result)
+            return result
         if m not in _GDP_ROWS and not (profile and m == 8192):
             return None
         if torch.cuda.is_current_stream_capturing():
@@ -260,6 +354,8 @@ class MixedReduction:
             if not comm.all_reduce(bad, stream=side).item():
                 self.ready = (comm, comm.comm, side)
                 self.local = not comm.all_reduce(local_bad, stream=side).item()
+        if self.output.solo is not None:
+            self.output.solo.calibrate(comm, side)
 
     def check_layer(self, shared, projection: torch.Tensor) -> bool:
         """Check replication and GEMM plans during the profile run only."""

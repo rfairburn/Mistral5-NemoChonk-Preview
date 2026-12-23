@@ -881,6 +881,33 @@ def test_ml5_mixed_shared_ring(rows: int, cut: int):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_ml5_solo_ring():
+    """Each quarter of the three-row output ends on a different rank."""
+    from vllm.models.mistral.mistral_large5.nvidia.rdna_handoff import _solo_sum
+
+    values = torch.tensor(
+        [
+            [238, -197, -0.0, 0],
+            [172, 117, -0.0, 0],
+            [103, 232, -0.0, 0],
+            [-99, 222, -0.0, 0],
+        ],
+        dtype=torch.bfloat16,
+    )
+    values.view(torch.int16)[:, 3] = torch.arange(0x7FC1, 0x7FC5, dtype=torch.int16)
+    parts = values.cuda()[:, None, :].expand(4, 2304, 4).contiguous()
+    result = parts.new_empty((3, 3072))
+    _solo_sum[(36,)](parts, result, num_warps=4)
+    for rank, chunk in enumerate(result.view(4, 576, 4)):
+        a, b, c, d = values.roll(-rank - 1, 0)
+        expected = ((a + b) + c) + d
+        expected[3] = d[3]
+        assert torch.equal(
+            chunk.view(torch.int16), expected.cuda().expand_as(chunk).view(torch.int16)
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_online_mxfp4_quantize_streams_cpu_staged_experts():
     """CPU-staged experts quantize on the accelerator, one expert at a time, to
     the same values as experts already on it."""

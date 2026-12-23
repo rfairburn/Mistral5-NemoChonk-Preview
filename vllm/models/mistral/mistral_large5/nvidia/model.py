@@ -125,7 +125,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
-    from .rdna_handoff import MixedReduction
+    from .rdna_handoff import MixedReduction, SoloReduction
 
 logger = init_logger(__name__)
 
@@ -331,6 +331,7 @@ class _MixerOverlap:
         self.mlp = mlp
         self.stream = stream
         self.mixed: MixedReduction | None = None
+        self.solo: SoloReduction | None = None
         self.local_shared: bool | None = None
         self.pipeline = False
         self.route_key = ""
@@ -394,6 +395,13 @@ class _MixerOverlap:
                 self.pending = self.pending._replace(events=tuple(events))
             elif gather:
                 comm.all_gather(dst, src, stream=self.stream)
+            elif (
+                stage == "shared"
+                and self.solo is not None
+                and self.solo.supports(comm, src)
+            ):
+                with torch.cuda.stream(self.stream):
+                    self.solo.reduce(comm, src, dst)
             else:
                 comm.all_reduce(src, dst, stream=self.stream)
         except BaseException:
@@ -489,7 +497,11 @@ def _mixer_routed(
         entry.check_owner("experts")
         pending = entry.pending
         try:
-            update = tp.all_reduce(partial)
+            if entry.solo is not None and entry.solo.supports(comm, partial):
+                update = torch.empty_like(partial)
+                entry.solo.reduce(comm, partial, update)
+            else:
+                update = tp.all_reduce(partial)
             routed = pending.dst
             assert comm is not None and not comm.disabled
             # Chain the reduction after both experts and the mixer reduction.
@@ -1442,6 +1454,7 @@ class MistralLarge5Model(nn.Module):
 
         # Wire cross-block wide-residual write+read fusion.
         mixed = None
+        context = vllm_config.compilation_config.static_forward_context
         for idx in range(self.start_layer, self.end_layer - 1):
             cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
@@ -1464,7 +1477,6 @@ class MistralLarge5Model(nn.Module):
 
                 if mixed is None:
                     mixed = MixedReduction()
-                context = vllm_config.compilation_config.static_forward_context
                 assert cur_layer.mixer_overlap_name is not None
                 entry = context[cur_layer.mixer_overlap_name]
                 assert isinstance(entry, _MixerOverlap)
@@ -1503,7 +1515,24 @@ class MistralLarge5Model(nn.Module):
             and not offload.uva.cpu_offload_gb
             and not offload.prefetch.offload_group_size
         ):
+            s = vllm_config.speculative_config
+            if (
+                s is not None
+                and s.method == "mtp"
+                and s.num_speculative_tokens == 2
+                and not s.parallel_drafting
+                and not s.num_speculative_tokens_per_batch_size
+                and not s.enable_adaptive_verification
+                and vllm_config.scheduler_config.max_num_seqs == 4
+            ):
+                from .rdna_handoff import SoloReduction
+
+                mixed.output.solo = SoloReduction()
             for spec, layer in zip(self.layer_specs, self.layers, strict=True):
+                if layer.overlap_gather and layer.mixer_overlap_name is not None:
+                    entry = context[layer.mixer_overlap_name]
+                    assert isinstance(entry, _MixerOverlap)
+                    entry.solo = mixed.output.solo
                 gdp = layer.self_attn
                 if (
                     isinstance(gdp, MistralGDPAttention)
