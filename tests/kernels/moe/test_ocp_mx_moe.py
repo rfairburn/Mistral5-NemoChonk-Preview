@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts import (
     aiter_mxfp4_w4a4_moe,
     aiter_mxfp4_w4a16_moe,
+    mxfp4_fused_triton_moe,
 )
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
     aiter_triton_kernel_w4a8_moe_forward,
@@ -49,6 +50,7 @@ from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.import_utils import has_humming, has_quark
 from vllm.utils.math_utils import next_power_of_2
@@ -4321,6 +4323,29 @@ def test_packed_mxfp4_xpu_strict_activation(
     assert output.shape == inputs.shape
     assert torch.isfinite(output).all()
     assert (output > 0).all()
+
+
+@triton.jit
+def _unpack_mxfp4_pairs(actual, expected):
+    packed = tl.arange(0, 256)
+    exp = tl.full((256,), 2, tl.int32) + tl.program_id(0)
+    lo, hi = mxfp4_fused_triton_moe._scaled_pair_bits(packed, exp)
+    offsets = tl.program_id(0) * 512 + packed
+    tl.store(actual + offsets, lo)
+    tl.store(actual + offsets + 256, hi)
+    tl.store(expected + offsets, mxfp4_fused_triton_moe._scaled_bits(packed & 15, exp))
+    tl.store(
+        expected + offsets + 256, mxfp4_fused_triton_moe._scaled_bits(packed >> 4, exp)
+    )
+
+
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="emulation backend targets ROCm")
+def test_mxfp4_pair_unpack_matches_scalar_bits():
+    """Cover every packed byte and normal scale, including signed zeros."""
+    actual = torch.empty((251, 512), dtype=torch.bfloat16, device="cuda")
+    expected = torch.empty_like(actual)
+    _unpack_mxfp4_pairs[(251,)](actual, expected)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.skipif(not ROCM_AVAILABLE, reason="emulation backend targets ROCm")

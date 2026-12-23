@@ -355,6 +355,21 @@ def _scaled_bits(code, exp):
 
 
 @triton.jit
+def _scaled_pair_bits(packed, exp):
+    # Separate E2M1 nibbles into 16-bit lanes. For magnitude m, bit 13 of
+    # 1024*(m+7) + 72*m+48 flags nonzero; bits 6:9 give 0, 1, 3, ..., 8.
+    pair = ((packed & 15) | (packed << 12)).to(tl.uint32)
+    t = (pair & 0x70007) * 1096 + 0x1C301C30
+    # With exp in [2, 252], both magnitudes fit below the sign bit.
+    bias = (((exp << 7) - 192) & 0x7FFF).to(tl.uint32)
+    bits = ((t >> 13) & 0x10001) * bias + (t & 0x03C003C0)
+    bits = bits | ((pair & 0x80008) << 12)
+    lo = bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    hi = (bits >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    return lo, hi
+
+
+@triton.jit
 def _clamp16_relu2(acc):
     x = acc.to(tl.bfloat16).to(tl.float32)
     clamped = (16.0 * tldevice.tanh(x * 0.0625)).to(tl.bfloat16)
@@ -462,8 +477,11 @@ def _mxfp4_gemm_subtile(
             (BLOCK_SIZE_N, HALF_K),
         )
         if normal:
-            w_lo = _scaled_bits(packed & 15, exp)
-            w_hi = _scaled_bits(packed >> 4, exp)
+            if BLOCK_SIZE_K == 32:
+                w_lo, w_hi = _scaled_pair_bits(packed, exp)
+            else:
+                w_lo = _scaled_bits(packed & 15, exp)
+                w_hi = _scaled_bits(packed >> 4, exp)
         else:
             scale = _e8m0_to_f32(exp)
             w_lo = (_gemv_e2m1_to_f32(packed & 15) * scale).to(tl.bfloat16)
@@ -904,7 +922,7 @@ def invoke_fused_mxfp4_moe_gemm(
             if on_gfx1100() and b.size(0) == 512:
                 if N == 768 and b.stride() == (393216, 1, 768):
                     block_size_n = block_size_k = 32
-                    num_warps = 2
+                    num_warps = 1
                 elif N == 1024 and b.is_contiguous():
                     block_size_k = 32
     if relu2_out is not None:
@@ -941,6 +959,8 @@ def invoke_fused_mxfp4_moe_gemm(
         BLOCK_SIZE_K=block_size_k,
         GROUP_SIZE_M=8,
         num_warps=num_warps,
+        # Keep the single-wave gfx1100 down projection spill-free.
+        **({"num_stages": 1} if num_warps == 1 else {}),
         **({"relu2_ptr": relu2_out} if relu2_out is not None else {}),
     )
 
