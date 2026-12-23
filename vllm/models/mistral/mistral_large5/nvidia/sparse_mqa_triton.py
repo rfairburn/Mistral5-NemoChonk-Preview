@@ -811,6 +811,23 @@ def _block_h_for(num_heads: int) -> int:
     return min(64, max(16, triton.next_power_of_2(num_heads)))
 
 
+def _capturing_dcp4() -> bool:
+    from vllm import envs
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.config import CUDAGraphMode
+    from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    return (
+        torch.cuda.is_current_stream_capturing()
+        and is_forward_context_available()
+        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        and not BreakableCUDAGraphCapture.is_active()
+        and get_dcp_world_size_and_rank()[0] == 4
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 def _run_sparse_mqa(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -871,6 +888,7 @@ def _run_sparse_mqa(
             f"{tuple(kv.shape)}"
         )
 
+    default_launch = out is None and num_splits is None
     if out is None:
         out = torch.empty((s_q, h_q, _HEAD_DIM), dtype=q.dtype, device=q.device)
     else:
@@ -900,6 +918,7 @@ def _run_sparse_mqa(
     sm_scale_log2 = float(sm_scale) * LOG2E
     num_warps = 4 if block_h <= 32 else 8
     block_n, stages = _BLOCK_N, 2
+    merge_h, merge_dv, merge_warps = block_h, _MERGE_BLOCK_DV, 4
     if is_fp8 and h_q == 16 and current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx1100
 
@@ -908,6 +927,17 @@ def _run_sparse_mqa(
             if not hasattr(_run_sparse_mqa, "rdna_tile"):
                 print("Round4 sparse FP8 tile", block_n, num_warps, stages, flush=True)
                 _run_sparse_mqa.rdna_tile = True
+            if (
+                default_launch
+                and has_topk_length
+                and index_topk == 2048
+                and (s_q, num_splits) in ((1, 16), (3, 16), (4, 16), (12, 8))
+                and _capturing_dcp4()
+            ):
+                # Spread the value accumulators over more waves to avoid spills.
+                # Keep the split boundaries and the 16-key reduction tile fixed.
+                num_warps = 8
+                merge_h, merge_dv, merge_warps = 1, 64, 1
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -1044,8 +1074,8 @@ def _run_sparse_mqa(
             num_stages=2,
         )
 
-    num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV
-    _sparse_mqa_merge_kernel[(s_q, num_head_groups, num_dv_tiles)](
+    merge_grid = (s_q, triton.cdiv(h_q, merge_h), _HEAD_DIM // merge_dv)
+    _sparse_mqa_merge_kernel[merge_grid](
         mid_out,
         mid_lse,
         mid_max,
@@ -1064,9 +1094,9 @@ def _run_sparse_mqa(
         lse.stride(0),
         lse.stride(1),
         NUM_KV_SPLITS=num_splits,
-        BLOCK_H=block_h,
-        BLOCK_DV_TILE=_MERGE_BLOCK_DV,
-        num_warps=4,
+        BLOCK_H=merge_h,
+        BLOCK_DV_TILE=merge_dv,
+        num_warps=merge_warps,
     )
     return out, max_logits, lse
 
