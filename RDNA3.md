@@ -1,0 +1,180 @@
+# NemoChonk Nano on four RX 7900 XTX GPUs
+
+This fork targets low latency for one interactive user without giving up
+long-prompt throughput or four concurrent 262,144-token sequences. The reference
+is [R25 (Skein)](https://github.com/rfairburn/Mistral5-NemoChonk-Preview/commit/970a8a1d2926c50b4c4f2c94b96f070d5b5bcaf5),
+not a stock vLLM release. It uses the original Nano checkpoint, including its
+MXFP4 routed experts and built-in multi-token predictor (MTP). No converted
+weights or separate draft model are needed. This is not a Flash configuration.
+
+## Reproduce the environment
+
+The reference machine ran Linux x86-64 with four 24 GiB `gfx1100` cards, each
+negotiating PCIe 4.0 x16 under load. Check the upstream links as well as the
+cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
+monitor memory and junction temperatures, especially for long prefills.
+
+The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
+with the R25 Python package overlaid. R25 changes no native sources relative to
+that base. The following is a portable reconstruction: build the wheel directly
+from R25 instead of maintaining an overlay. It pins the main dependencies, not
+every transitive package. The reference used `uv` 0.13.17, the ROCm 10.0 HIP
+compiler and RCCL 2.30.4. Install the matching driver and development tools first.
+
+```bash
+set -euo pipefail
+git clone https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r25
+cd nemo-r25
+git checkout --detach 970a8a1d2926c50b4c4f2c94b96f070d5b5bcaf5
+export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
+export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
+export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
+uv venv --python 3.12.16 .venv
+source .venv/bin/activate
+amd=https://stable.repo.amd.com/rocm/whl-next/
+pins="$VIRTUAL_ENV/rocm-pins.txt"
+printf '%s\n' 'torch==2.13.0+rocm10.0.0' 'torchvision==0.28.0+rocm10.0.0' \
+  'triton==3.8.0+git4cff872c.rocm10.0.0' 'rocm==10.0.0' \
+  'transformers==5.27.1' 'mistral_common==2.0.0rc1' > "$pins"
+uv pip install --index "$amd" -c "$pins" torch
+uv pip install --index "$amd" -c "$pins" 'torch[device-gfx1100]' 'rocm[libraries,device-gfx1100]'
+uv pip install --index "$amd" -c "$pins" 'torchvision[device-gfx1100]'
+uv pip install -c "$pins" --override "$pins" -r requirements/rocm.txt \
+  'cmake>=3.26.1' ninja wheel jinja2
+MAX_JOBS=12 nice -n 19 uv build --wheel --no-build-isolation --python "$VIRTUAL_ENV/bin/python"
+uv pip install -c "$pins" --override "$pins" dist/vllm-*.whl
+sp=$("$VIRTUAL_ENV/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+test -d "$sp/_rocm_sdk_core/share/amd_smi"
+printf '%s\n' "$sp/_rocm_sdk_core/share/amd_smi" > "$sp/amd_smi.pth"
+uv pip check
+cd ..  # Do not import the unbuilt checkout instead of the installed wheel.
+"$VIRTUAL_ENV/bin/python" -I -c 'import amdsmi, vllm._C, vllm._rocm_C, torch; print(torch.__version__, torch.version.hip)'
+```
+
+The build may warn that it expects PyTorch 2.14 or newer. The tested stack
+used the AMD 2.13 device wheels above, not PyPI's default torch. CPython 3.12.16
+is the historical server version, not a recommendation for benchmark clients.
+Use a separate modern client environment when comparing builds.
+
+## Launch locally
+
+In the same shell, download the [Nano snapshot](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2)
+with the Hugging Face CLI, or set `MODEL` to that complete local snapshot.
+Run the server directly; a model manager is not required. `0,1,3,2` is the
+tested device order, not a universal optimum. Adjust both masks together.
+
+```bash
+MODEL=$(hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --revision 734979ee6f2e51b194a223139ce58b00f7a6dde2)
+export HIP_VISIBLE_DEVICES=0,1,3,2 CUDA_VISIBLE_DEVICES=0,1,3,2
+unset NCCL_PROTO NCCL_ALGO
+export NCCL_TUNER_PLUGIN=none
+export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
+export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r25-gfx1100"
+export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
+vllm serve "$MODEL" \
+  --host 127.0.0.1 --port 8000 \
+  --served-model-name Mistral-5-Nano-NemoChonk-95B-A7B-MXFP4 \
+  --tokenizer-mode mistral --config-format mistral --load-format mistral \
+  --tensor-parallel-size 4 --decode-context-parallel-size 4 \
+  --max-model-len 262144 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+  --kv-cache-memory-bytes 1811939328 \
+  --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
+  --enable-per-request-metrics --enable-prompt-tokens-details \
+  --enable-force-include-usage --max-logprobs 0 \
+  --compilation-config.mode 3 --compilation-config.cudagraph_mode FULL_DECODE_ONLY \
+  --compilation-config.cudagraph_capture_sizes '[1,2,4,8,12,16]' \
+  --speculative-config.method mtp --speculative-config.num_speculative_tokens 2 \
+  --speculative-config.draft_sample_method probabilistic
+```
+
+- Tensor parallelism splits the model over four GPUs. Decode context parallelism
+  shards the attention cache across **those same four GPUs**, not another four.
+  The 8,192-token scheduler budget chunks long prefills; it is not the context limit.
+- The KV budget is **per GPU**. Check the startup log for usable capacity:
+  1,089,750 tokens here, versus 1,048,576 needed for four full sequences.
+  Each sequence's limit includes the response. `--max-num-seqs` alone does not
+  guarantee capacity. Verify no preemption under load.
+- Two draft tokens give three target verification rows per user. Several
+  kernels specialize for 3 or 12 rows; these are not the CLI capture list.
+  Use separate compiler caches per build and exclude initial compilation and
+  graph capture from warm timings.
+- Let RCCL choose its protocol and algorithm. Forcing low-latency mode changed
+  BF16 reduction results in testing and made some large transfers slower.
+
+From another shell, check `curl -fsS http://127.0.0.1:8000/health` and
+`curl -fsS http://127.0.0.1:8000/v1/models`, then use the
+[example requests](README.md#query-the-server) with the served name above.
+
+## What changed and why
+
+Use `git show <commit>` to inspect each change. Start with the
+[stream scheduling](vllm/models/mistral/mistral_large5/nvidia/model.py),
+[calibrated reductions](vllm/models/mistral/mistral_large5/nvidia/rdna_handoff.py)
+and [MXFP4 kernels](vllm/model_executor/layers/fused_moe/experts/mxfp4_fused_triton_moe.py).
+These paths target particular shapes and hardware; the fallback often matters
+as much as the fast path.
+
+| Commits | Change | Reason |
+| --- | --- | --- |
+| `8fa5cbf`, `a5f3da0` | RDNA recurrence, sparse attention and MXFP4 paths | Adapt the ROCm base to wave32 execution and reuse work across verification rows. |
+| `68f373e`, `cb15bd6`, `623f221`, `5e601ac` | Shard index selection by row, compact candidate exchange and specialize FP8 scoring | Send less data over PCIe at long context, including uneven batches. |
+| `846ccb2`, `dfae870`, `e8b102f`, `7803ad3` | Small router and vocabulary projections, sparse routed expert decode and packed-stride fix | Avoid generic large-batch work and keep distinct expert reductions from aliasing. |
+| `d12ea3a`, `db72a49` | Long-context and mixed prefill/decode paths | Process long prompts efficiently while other requests are decoding. |
+| `5af66ba`, `5c2654f`, `325b4fd`, `196beff`, `8ad029b` | Overlap routed experts, mixer work, prefill reductions and attention merges | Hide communication behind independent computation rather than changing the math. |
+| `dae7496`, `32be90c` (R21) | Gather owner-local shared outputs and narrow GDP inputs | Exchange smaller intermediate tensors instead of redundant full-width results. |
+| `0210651` (R22) | Unpack MXFP4 pairs together for prefill | Reduce conversion work without changing checkpoint storage or decode. |
+| `cd9ac46` (R23) | Gather eligible three-row partials, then sum locally in calibrated RCCL order | Reduce small-collective latency; retain the original reduction if calibration fails. |
+| `1ea52a2` (R24) | Change sparse FP8 decode workgroup geometry | Reduce register spills without changing split boundaries or merge order. |
+| `970a8a1` (R25) | Fuse expert activation with pair compaction, move router conversion into the kernel and remove redundant output copies | Shorten decode rounds without changing MTP, mixed-batch GDP handling or weights. |
+
+## Measure the same workload
+
+The final comparison used warm servers in R24, R25, R25, R24 order. Warm up
+both solo and concurrent shapes. Use distinct uncached prompts, streaming,
+1,024 generated tokens per request, `ignore_eos=true`, temperature 1.0,
+`top_p=1.0`, `min_p=0.005` and matched seeds. Per build: 12 solo requests at
+about 16,500 input tokens, four at 65,670 and four groups of four simultaneous
+requests at about 9,950 tokens **each**. Prompt content affects acceptance;
+these are reference measurements, not expected results for every workload.
+
+| Workload | R24 prompt tok/s | R25 prompt tok/s | R24 generation tok/s | R25 generation tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Solo 16K | 9,105.50 | 9,122.00 | 144.10 | 147.72 |
+| Solo 65K | 11,346.97 | 10,971.32 | 141.12 | 146.07 |
+| Solo, equal weighting by length | 10,812.55 | 10,542.20 | 142.59 | 146.89 |
+| Four active, aggregate | 8,723.42 | 8,724.05 | 406.94 | 403.76 |
+
+- Prompt rate is total input tokens divided by time to first token (last
+  first token for a group). Solo generation counts 1,023 tokens after the
+  first. Pool token counts and durations separately, not the rates.
+- For four streams, sample `/metrics` every 250 ms. Keep the interval after
+  all prompts are processed with four running and none waiting. Drop the first
+  and last samples, then divide the change in `vllm:generation_tokens_total`
+  by elapsed time. Including the drain after one stream finishes gives a
+  different number. Track preemptions, cached tokens and slow intervals.
+- Solo rounds fell from 13.658 to 13.380 ms; tokens per round rose from 1.9475
+  to 1.9654. Report both: acceptance can hide a kernel slowdown or make a
+  scheduling change look faster. No decode interval was flagged in this set
+  (fewer than four drafts per active stream between retained samples).
+- One slow 65K prefill is included. Separate prefill repeats (28 per length
+  per build) measured -0.03% at 16K and +0.04% at 65K. Four-stream prefill
+  repeats (14 groups per build) measured -1.27%; a small loss remains possible.
+
+## Correctness checks and limits
+
+In sampled R24/R25 comparisons, 232,818,063,360 values matched with no observed
+differences. The unchanged mixed GDP path was not part of that count. Scoring
+matched on 24,570 positions; tool, vision and prefix-reuse checks passed.
+Fresh lookup checks scored 601/720 versus 607/720. This is not proof of
+equivalence. The regression subset was not all green: both builds had 159
+passes and the same 68 failures or errors.
+
+When porting, compare the **ordered** sparse indices and raw output bits, not
+only the selected set or final text. In testing, reordering identical winners
+changed downstream results. Check graph and fallback paths separately, then
+measure solo and concurrent generation, prefill at each length and capacity.
+An isolated kernel speedup is not evidence of a faster server.

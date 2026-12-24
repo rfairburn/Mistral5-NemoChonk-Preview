@@ -48,6 +48,10 @@ This repository is a [vLLM](https://github.com/vllm-project/vllm) fork maintaine
 > [!WARNING]
 > **Disclaimer: this is not max brrrr.** This repository is a *reference implementation*.
 
+**Running Nano on four AMD RX 7900 XTX cards?** See this fork's
+[RDNA3 guide](RDNA3.md) for the ROCm build, launch settings, optimization
+history and measured results. The NVIDIA instructions below describe the upstream setup.
+
 ### Highlights
 
 - **Hybrid GDP + Sparse MQA architecture:** combines linear-attention throughput with sparse full-attention recall up to **1M tokens** (`1,048,576`).
