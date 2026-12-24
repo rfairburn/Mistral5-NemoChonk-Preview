@@ -38,7 +38,7 @@ def _ml5_decode_router(
     # Keep the full K reduction in one wave, in input order.
     for start in tl.range(0, 3072, BK, num_stages=2):
         k = start + tl.arange(0, BK)
-        a = tl.load(x + (rows % M)[:, None] * 3072 + k[None, :])
+        a = tl.load(x + (rows % M)[:, None] * 3072 + k[None, :]).to(tl.float32)
         b = tl.load(weight + cols[None, :] * 3104 + k[:, None])
         acc = tl.dot(a, b, acc, input_precision="ieee")
     tl.store(out + rows[:, None] * 512 + cols[None, :], acc, mask=rows[:, None] < M)
@@ -53,7 +53,8 @@ def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             and x.is_contiguous()
             and weight.shape == (512, 3072)
             and weight.stride() == (3104, 1)
-            and x.dtype == weight.dtype == torch.float32
+            and x.dtype in (torch.float32, torch.bfloat16)
+            and weight.dtype == torch.float32
             and x.is_cuda
             and x.device == weight.device
             and torch.version.hip
@@ -64,12 +65,12 @@ def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             if on_gfx1100():
                 m = x.shape[0]
                 bn, bk = (8, 64) if m <= 4 else (16, 32)
-                out = x.new_empty((m, 512))
+                out = x.new_empty((m, 512), dtype=torch.float32)
                 _ml5_decode_router[(512 // bn, triton.cdiv(m, 4))](
                     x, weight, out, m, bn, bk, num_warps=1, num_stages=2
                 )
                 return out
-        return torch.nn.functional.linear(x, weight)
+        return torch.nn.functional.linear(x.to(weight.dtype), weight)
     import ctypes as c
     if not hasattr(_router_mm, "fn"):
         lib = c.CDLL("librocblas.so.5")
@@ -466,10 +467,21 @@ class GateLinear(ReplicatedLinear):
             and self.is_unquantized
             and x.dtype != self.weight.dtype
         ):
-            x = x.to(self.weight.dtype)
+            # Small eager batches convert inside the decode router kernel.
+            if not (
+                not torch.compiler.is_compiling()
+                and current_platform.is_rocm()
+                and x.ndim == 2
+                and x.shape[0] <= 16
+                and x.dtype == torch.bfloat16
+                and self.bias is None
+                and self.weight.shape == (512, 3072)
+            ):
+                x = x.to(self.weight.dtype)
         if (current_platform.is_rocm() and self.is_unquantized and self.bias is None
                 and self.weight.shape == (512, 3072) and x.ndim == 2
-                and x.dtype == self.weight.dtype == self.out_dtype == torch.float32):
+                and x.dtype in (torch.float32, torch.bfloat16)
+                and self.weight.dtype == self.out_dtype == torch.float32):
             return self._return(torch.ops.vllm.ml5_router_mm(x, self.weight))
         base_output = super().forward(x)
         output_bias: Parameter | None = None

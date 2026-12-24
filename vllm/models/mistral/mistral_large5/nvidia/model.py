@@ -450,13 +450,14 @@ def _route_fork(
         return
     main = torch.cuda.current_stream()
     src = shortcut.clone()
-    dst = shortcut.new_empty((rows, entry.mlp.latent_size))
     entry.stream.wait_stream(main)
-    entry.pending = _PendingMixer(ref(ctx), main, src, dst, "experts")
+    entry.pending = _PendingMixer(ref(ctx), main, src, src, "experts")
     try:
         with torch.cuda.stream(entry.stream):
             inputs, logits = entry.mlp.routed_prologue(src, None)
-            dst.copy_(entry.mlp.experts(inputs, logits))
+            dst = entry.mlp.experts(inputs, logits)
+        assert dst.shape == (rows, entry.mlp.latent_size) and dst.is_contiguous()
+        entry.pending = entry.pending._replace(dst=dst)
         if not capture:
             # Warm hipBLASLt on this stream, but overlap only in full graphs.
             main.wait_stream(entry.stream)

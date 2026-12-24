@@ -10,6 +10,8 @@ Weights are dequantized on the fly during each forward, we fall back to calling
 is applied on activations via `moe_kernel_quantize_input`.
 """
 
+from functools import partial
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -365,12 +367,8 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     mul_routed_weight=apply_router_weight_on_input,
                     expert_map=expert_map,
                 )
-                self.activation(
-                    activation,
-                    intermediate_cache2,
-                    intermediate_cache1.view(-1, n1),
-                )
-                invoke_fused_mxfp4_moe_gemv(
+                run_w2 = partial(
+                    invoke_fused_mxfp4_moe_gemv,
                     intermediate_cache2,
                     w2,
                     w2_scale,
@@ -381,6 +379,20 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
                     mul_routed_weight=mul_rw_gemm2,
                     expert_map=expert_map,
                 )
+                limit = self.activation_config.activation_clamped_relu2_limit
+                if not (
+                    activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+                    and limit is not None
+                    and n1 == k2
+                    and intermediate_cache1.dtype == torch.bfloat16
+                    and run_w2(relu2_in=intermediate_cache1, relu2_scale=float(limit))
+                ):
+                    self.activation(
+                        activation,
+                        intermediate_cache2,
+                        intermediate_cache1.view(-1, n1),
+                    )
+                    run_w2()
             else:
                 tile_m = 64 if num_tokens >= 1920 else 16
                 adaptive = False

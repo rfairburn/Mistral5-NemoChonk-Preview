@@ -644,6 +644,30 @@ def _compact_pairs(a_ptr, index_ptr, count_ptr):
 
 
 @triton.jit
+def _clamped_relu2_bits(x, scale, inv_scale):
+    clamped = (scale * tldevice.tanh(x * inv_scale)).to(tl.bfloat16)
+    relu = tl.maximum(0.0, clamped.to(tl.float32))
+    return (relu * relu).to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32)
+
+
+@triton.jit
+def _relu2_compact_pairs(x_ptr, out_ptr, index_ptr, count_ptr, scale, inv_scale):
+    slot = tl.program_id(0)
+    pair = tl.arange(0, 512)
+    raw = tl.load(x_ptr + slot * 512 + pair)
+    lo = (raw << 16).to(tl.float32, bitcast=True)
+    hi = (raw & -65536).to(tl.float32, bitcast=True)
+    lo = _clamped_relu2_bits(lo, scale, inv_scale)
+    hi = _clamped_relu2_bits(hi, scale, inv_scale)
+    bits = (lo & 0xFFFF) | (hi << 16)
+    tl.store(out_ptr + slot * 512 + pair, bits)
+    active = (bits & 0x7FFF7FFF) != 0
+    pos = tl.cumsum(active.to(tl.int32), 0)
+    tl.store(index_ptr + slot * 512 + pos - 1, pair, active)
+    tl.store(count_ptr + slot, tl.sum(active.to(tl.int32), 0))
+
+
+@triton.jit
 def _sparse_dot(
     a_ptr,
     weights,
@@ -750,11 +774,14 @@ def invoke_fused_mxfp4_moe_gemv(
     a_is_expanded: bool,
     mul_routed_weight: bool,
     expert_map: torch.Tensor | None = None,
-) -> None:
+    relu2_in: torch.Tensor | None = None,
+    relu2_scale: float = 0.0,
+) -> bool:
+    """Returns whether `relu2_in` was activated into `a` on the way."""
     num_tokens, top_k = topk_ids.shape
     num_slots = num_tokens * top_k
     if num_slots == 0:
-        return
+        return False
     N = b.shape[1]
     K = b.shape[2] * 2
     if b_scale.ndim == 2:
@@ -796,7 +823,18 @@ def invoke_fused_mxfp4_moe_gemv(
         pairs = a_2d.view(torch.int32)
         index = torch.empty_like(pairs)
         counts = pairs.new_empty((num_slots,))
-        _compact_pairs[(num_slots,)](pairs, index, counts, num_warps=2)
+        if relu2_in is None:
+            _compact_pairs[(num_slots,)](pairs, index, counts, num_warps=2)
+        else:
+            _relu2_compact_pairs[(num_slots,)](
+                relu2_in.view(-1, K).view(torch.int32),
+                pairs,
+                index,
+                counts,
+                relu2_scale,
+                1.0 / relu2_scale,
+                num_warps=2,
+            )
         bk = 32 if num_tokens <= 3 else 16
         _sparse_w2[(num_slots, 12)](
             pairs,
@@ -812,7 +850,10 @@ def invoke_fused_mxfp4_moe_gemv(
             bk,
             num_warps=bk // 8,
         )
-        return
+        return relu2_in is not None
+
+    if relu2_in is not None:
+        return False
 
     w1 = (
         gfx1100
@@ -838,7 +879,7 @@ def invoke_fused_mxfp4_moe_gemv(
         _paired_w1[(128, num_slots)](
             a_2d, b, b_scale, c_2d, flat_ids, partners, num_slots, half, num_warps=1
         )
-        return
+        return False
 
     block_k = (
         256 if a_is_expanded and num_tokens == 1 and K >= 1024 and N <= 1024 else 128
@@ -875,6 +916,7 @@ def invoke_fused_mxfp4_moe_gemv(
         HALF=half and w1,
         num_warps=1,
     )
+    return False
 
 
 def invoke_fused_mxfp4_moe_gemm(

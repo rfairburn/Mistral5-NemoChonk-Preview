@@ -1570,7 +1570,9 @@ class FusedMoEKernelModularImpl:
         if current_platform.is_rocm():
             from vllm._aiter_ops import rocm_aiter_ops
 
-            if use_output_alias and rocm_aiter_ops.is_fused_moe_enabled():
+            if use_output_alias and (
+                rocm_aiter_ops.is_fused_moe_enabled() or M_full <= 16
+            ):
                 fused_out = output_alias
         elif use_output_alias:
             fused_out = output_alias
