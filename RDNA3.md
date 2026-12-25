@@ -81,7 +81,7 @@ vllm serve "$MODEL" \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --tensor-parallel-size 4 --decode-context-parallel-size 4 \
   --max-model-len 262144 --max-num-seqs 4 --max-num-batched-tokens 8192 \
-  --kv-cache-memory-bytes 1811939328 \
+  --kv-cache-memory-bytes 1811939328 --kv-offloading-size 48 \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
   --enable-per-request-metrics --enable-prompt-tokens-details \
   --enable-force-include-usage --max-logprobs 0 \
@@ -98,6 +98,15 @@ vllm serve "$MODEL" \
   1,089,750 tokens here, versus 1,048,576 needed for four full sequences.
   Each sequence's limit includes the response. `--max-num-seqs` alone does not
   guarantee capacity. Verify no preemption under load.
+- `--kv-offloading-size 48` adds a 48 GiB prefix cache in system RAM, in total
+  rather than per GPU. It holds about 8.5 million tokens, so more than four
+  conversations can take turns on the four slots without rereading a prompt
+  that was evicted from VRAM. It does not add slots or extend the context
+  limit: a running sequence must still fit in VRAM. vLLM copies prompts to RAM
+  as it processes them, not only when VRAM is full. The memory is allocated and
+  pinned at startup, so use a smaller size or omit the flag if the host cannot
+  spare it. The cache is empty again after a restart. See the
+  [KV offloading guide](docs/features/kv_offloading_usage.md).
 - Two draft tokens give three target verification rows per user. Several
   kernels specialize for 3 or 12 rows; these are not the CLI capture list.
   Use separate compiler caches per build and exclude initial compilation and
@@ -163,6 +172,28 @@ these are reference measurements, not expected results for every workload.
 - One slow 65K prefill is included. Separate prefill repeats (28 per length
   per build) measured -0.03% at 16K and +0.04% at 65K. Four-stream prefill
   repeats (14 groups per build) measured -1.27%; a small loss remains possible.
+
+### System RAM cache
+
+The comparison above ran without `--kv-offloading-size`. These R25 runs isolate
+the 48 GiB cache with the same prompts and server settings. In the rotation
+test, eight conversations of about 150,000 tokens each shared four slots, more
+than VRAM can hold, and each was then revisited twice with a short follow-up.
+
+| Workload | No RAM cache | 48 GiB RAM cache |
+| --- | ---: | ---: |
+| Revisit all eight conversations, per round | 81 s | 5.3 s |
+| Prompt tokens reused when revisiting | 25.0% | 99.8% |
+| New 42K prompt, prompt tok/s | 10,646 | 10,440 |
+| Four new 6.6K prompts, aggregate prompt tok/s | 7,438 | 7,092 |
+| Solo generation tok/s | 126.6 | 126.3 |
+| Four active, aggregate generation tok/s | 325.5 | 323.3 |
+
+Copying new prompts to RAM cost 2% to 5% of prefill speed; generation was within
+1%. All 24 replies in each rotation run recalled a code unique to that
+conversation, including after a reload from RAM. This was one rotation run and
+two speed repeats per configuration, using greedy sampling and different prompts
+from the table above, so do not compare speeds between the tables.
 
 ## Correctness checks and limits
 
