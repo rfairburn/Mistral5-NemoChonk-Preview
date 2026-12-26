@@ -69,6 +69,7 @@ MODEL=$(hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
 export HIP_VISIBLE_DEVICES=0,1,3,2 CUDA_VISIBLE_DEVICES=0,1,3,2
 unset NCCL_PROTO NCCL_ALGO
 export NCCL_TUNER_PLUGIN=none
+export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
@@ -100,13 +101,21 @@ vllm serve "$MODEL" \
   guarantee capacity. Verify no preemption under load.
 - `--kv-offloading-size 48` adds a 48 GiB prefix cache in system RAM, in total
   rather than per GPU. It holds about 8.5 million tokens, so more than four
-  conversations can take turns on the four slots without rereading a prompt
-  that was evicted from VRAM. It does not add slots or extend the context
-  limit: a running sequence must still fit in VRAM. vLLM copies prompts to RAM
-  as it processes them, not only when VRAM is full. The memory is allocated and
+  conversations can take turns on the four slots without rereading a prompt that
+  was evicted from VRAM. It does not add slots or extend the context limit: a
+  running sequence must still fit in VRAM. vLLM copies prompts to RAM as it
+  processes them, not only when VRAM is full. By default
+  (`offload_prompt_only`), generated tokens are not copied until a later prompt
+  includes them, so if a conversation is evicted from VRAM before its next turn,
+  usually only its latest response must be reread. The memory is allocated and
   pinned at startup, so use a smaller size or omit the flag if the host cannot
-  spare it. The cache is empty again after a restart. See the
-  [KV offloading guide](docs/features/kv_offloading_usage.md).
+  spare it. The cache is empty again after a restart. See the [KV offloading
+  guide](docs/features/kv_offloading_usage.md).
+- `HSA_TOOLS_DISABLE_REGISTER=1` stops two ROCm runtime threads in each GPU
+  worker process from busy-waiting. CPU use per worker fell from about 200% (two
+  full CPU threads) to 2% when idle, and from about 360% to 190% during
+  inference, with no clear change in speed. Use it for normal operation; unset
+  it when using ROCm profiling tools, which may need that registration.
 - Two draft tokens give three target verification rows per user. Several
   kernels specialize for 3 or 12 rows; these are not the CLI capture list.
   Use separate compiler caches per build and exclude initial compilation and
@@ -191,9 +200,11 @@ than VRAM can hold, and each was then revisited twice with a short follow-up.
 
 Copying new prompts to RAM cost 2% to 5% of prefill speed; generation was within
 1%. All 24 replies in each rotation run recalled a code unique to that
-conversation, including after a reload from RAM. This was one rotation run and
-two speed repeats per configuration, using greedy sampling and different prompts
-from the table above, so do not compare speeds between the tables.
+conversation, including after a reload from RAM. Follow-ups after long responses
+will reuse slightly less, because the latest response may not be in RAM yet.
+This was one rotation run and two speed repeats per configuration, using greedy
+sampling and different prompts from the table above, so do not compare speeds
+between the tables.
 
 ## Correctness checks and limits
 
