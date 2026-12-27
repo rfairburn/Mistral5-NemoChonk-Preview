@@ -245,9 +245,10 @@ tokenizer files, so unset `HF_HUB_OFFLINE` for it unless they are cached. The
 Quark emulation tests compile an extension on first use; if that fails, add the
 ROCm `include` and `lib` directories to `CPATH` and `LIBRARY_PATH`.
 
-The `ty` pre-commit hook also fails, with 16 static type errors: 9 from the
-original release and 7 from the RDNA3 work. Ty checks annotations without
-running the code, and none of these errors is linked to a known runtime failure.
+The `ty` pre-commit hook also fails. It reports 21 diagnostics: 5 warnings and
+16 static type errors, 9 of them from the original release and 7 from the RDNA3
+work. Ty checks annotations without running the code, and none of these errors
+is linked to a known runtime failure.
 
 ### Porting checks
 
