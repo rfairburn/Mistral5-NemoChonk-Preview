@@ -231,11 +231,23 @@ path on gfx1100:
 | 1 | It expects Nano's activation to be unsupported by the shared MoE code, but `6a8840d` added that support. |
 
 Another 1,098 cases were skipped, mostly because they require CUDA or gfx950;
-all 871 `rocm_fp32_router_gemm` cases are gfx950-only. To reproduce the count,
-install `tblib` from `requirements/test/rocm.txt` and keep `tests/conftest.py`
-enabled. The Quark emulation tests compile an extension on first use; if that
-fails, add the ROCm `include` and `lib` directories to `CPATH` and
-`LIBRARY_PATH`. This rerun covered R25 only.
+all 871 `rocm_fp32_router_gemm` cases are gfx950-only. This rerun covered R25
+only. To reproduce the count, run these files:
+
+- `tests/kernels/moe/test_ocp_mx_moe.py`
+- `tests/kernels/test_gate_linear_rocm_dispatch.py`
+- `tests/kernels/test_rocm_fp32_router_gemm.py`
+- `tests/models/mistral/test_mistral_large5.py`
+
+Install `tblib` from `requirements/test/rocm.txt` and keep `tests/conftest.py`
+enabled. `test_mxfp4_loading_and_execution_moe` downloads configuration and
+tokenizer files, so unset `HF_HUB_OFFLINE` for it unless they are cached. The
+Quark emulation tests compile an extension on first use; if that fails, add the
+ROCm `include` and `lib` directories to `CPATH` and `LIBRARY_PATH`.
+
+The `ty` pre-commit hook also fails, with 16 static type errors: 9 from the
+original release and 7 from the RDNA3 work. Ty checks annotations without
+running the code, and none of these errors is linked to a known runtime failure.
 
 ### Porting checks
 
