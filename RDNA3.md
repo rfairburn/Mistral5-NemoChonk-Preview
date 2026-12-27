@@ -212,8 +212,32 @@ In sampled R24/R25 comparisons, 232,818,063,360 values matched with no observed
 differences. The unchanged mixed GDP path was not part of that count. Scoring
 matched on 24,570 positions; tool, vision and prefix-reuse checks passed.
 Fresh lookup checks scored 601/720 versus 607/720. This is not proof of
-equivalence. The regression subset was not all green: both builds had 159
-passes and the same 68 failures or errors.
+equivalence.
+
+### Regression tests
+
+On R25, 208 of 227 tests passed in the MXFP4 MoE, gate dispatch and Mistral
+model test files, not counting the platform skips below. This replaces an
+earlier count of 159 passes and 68 failures or errors, most of which came from
+an incomplete test setup. No remaining case is a failure in the Mistral 5 Nano
+path on gfx1100:
+
+| Tests | Why they do not pass |
+| ---: | --- |
+| 7 | The emulated MXFP4 path undersizes a buffer for gated activations such as SiLU. This predates the RDNA3 work (`6a8840d`). Nano's activation is not gated, so its buffers are large enough. Six of these tests also expect a separate weight-unpacking step that this path does not use. |
+| 4 | They patch the CUDA-only Cake GDP kernel, which needs FlashInfer. |
+| 4 | They start engines with other models: one needs eight GPUs and three were not run to completion. |
+| 3 | They need AITER to quantize test weights. This build does not use AITER. |
+| 1 | It expects Nano's activation to be unsupported by the shared MoE code, but `6a8840d` added that support. |
+
+Another 1,098 cases were skipped, mostly because they require CUDA or gfx950;
+all 871 `rocm_fp32_router_gemm` cases are gfx950-only. To reproduce the count,
+install `tblib` from `requirements/test/rocm.txt` and keep `tests/conftest.py`
+enabled. The Quark emulation tests compile an extension on first use; if that
+fails, add the ROCm `include` and `lib` directories to `CPATH` and
+`LIBRARY_PATH`. This rerun covered R25 only.
+
+### Porting checks
 
 When porting, compare the **ordered** sparse indices and raw output bits, not
 only the selected set or final text. In testing, reordering identical winners
