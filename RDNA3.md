@@ -2,10 +2,11 @@
 
 This fork targets low latency for one interactive user without giving up
 long-prompt throughput or four concurrent 262,144-token sequences. The reference
-is [R25 (Skein)](https://github.com/rfairburn/Mistral5-NemoChonk-Preview/commit/970a8a1d2926c50b4c4f2c94b96f070d5b5bcaf5),
-not a stock vLLM release. It uses the original Nano checkpoint, including its
-MXFP4 routed experts and built-in multi-token predictor (MTP). No converted
-weights or separate draft model are needed. This is not a Flash configuration.
+is R26 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
+Nano's original checkpoint, including the MXFP4 routed experts and built-in
+multi-token predictor (MTP). Only the drafter's copy of the output projection
+is quantized at load time. No converted weights or separate draft model are
+needed. This is not a Flash configuration.
 
 ## Reproduce the environment
 
@@ -15,17 +16,17 @@ cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
 monitor memory and junction temperatures, especially for long prefills.
 
 The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
-with the R25 Python package overlaid. R25 changes no native sources relative to
+with the R26 Python package overlaid. R26 changes no native sources relative to
 that base. The following is a portable reconstruction: build the wheel directly
-from R25 instead of maintaining an overlay. It pins the main dependencies, not
+from R26 instead of maintaining an overlay. It pins the main dependencies, not
 every transitive package. The reference used `uv` 0.13.17, the ROCm 10.0 HIP
 compiler and RCCL 2.30.4. Install the matching driver and development tools first.
 
 ```bash
 set -euo pipefail
-git clone https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r25
-cd nemo-r25
-git checkout --detach 970a8a1d2926c50b4c4f2c94b96f070d5b5bcaf5
+git clone --branch feature/nemochonk-rdna3-r4 \
+  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r26
+cd nemo-r26
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
 export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
 export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
@@ -73,7 +74,7 @@ export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r25-gfx1100"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r26-gfx1100"
 export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
 export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
 vllm serve "$MODEL" \
@@ -82,6 +83,7 @@ vllm serve "$MODEL" \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --tensor-parallel-size 4 --decode-context-parallel-size 4 \
   --max-model-len 262144 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+  --long-prefill-token-threshold 6144 \
   --kv-cache-memory-bytes 1811939328 --kv-offloading-size 48 \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
   --enable-per-request-metrics --enable-prompt-tokens-details \
@@ -89,12 +91,18 @@ vllm serve "$MODEL" \
   --compilation-config.mode 3 --compilation-config.cudagraph_mode FULL_DECODE_ONLY \
   --compilation-config.cudagraph_capture_sizes '[1,2,4,8,12,16]' \
   --speculative-config.method mtp --speculative-config.num_speculative_tokens 2 \
+  --speculative-config.draft_lm_head_quantization int4_per_group_32_asym \
   --speculative-config.draft_sample_method probabilistic
 ```
 
 - Tensor parallelism splits the model over four GPUs. Decode context parallelism
   shards the attention cache across **those same four GPUs**, not another four.
   The 8,192-token scheduler budget chunks long prefills; it is not the context limit.
+- R26 reserves room for competing requests by limiting each long prefill to
+  6,144 tokens per step under contention. A solo request can use all 8,192.
+  This lets a short request start sooner during a long read, but can delay
+  the first response when several long prompts arrive together. Omit
+  `--long-prefill-token-threshold` to favor the first long prompt instead.
 - The KV budget is **per GPU**. Check the startup log for usable capacity:
   1,089,750 tokens here, versus 1,048,576 needed for four full sequences.
   Each sequence's limit includes the response. `--max-num-seqs` alone does not
@@ -116,6 +124,11 @@ vllm serve "$MODEL" \
   full CPU threads) to 2% when idle, and from about 360% to 190% during
   inference, with no clear change in speed. Use it for normal operation; unset
   it when using ROCm profiling tools, which may need that registration.
+- The drafter stores a separate asymmetric INT4 head with one scale and zero
+  point per 32 weights. Allow about 111 MiB extra per GPU for this copy.
+  On the four-card decode path, ranks exchange BF16 draft logits before
+  widening to FP32. The target verifies with its original head and the same
+  probabilistic sampler. Draft acceptance and sampled text can change.
 - Two draft tokens give three target verification rows per user. Several
   kernels specialize for 3 or 12 rows; these are not the CLI capture list.
   Use separate compiler caches per build and exclude initial compilation and
@@ -148,10 +161,63 @@ as much as the fast path.
 | `cd9ac46` (R23) | Gather eligible three-row partials, then sum locally in calibrated RCCL order | Reduce small-collective latency; retain the original reduction if calibration fails. |
 | `1ea52a2` (R24) | Change sparse FP8 decode workgroup geometry | Reduce register spills without changing split boundaries or merge order. |
 | `970a8a1` (R25) | Fuse expert activation with pair compaction, move router conversion into the kernel and remove redundant output copies | Shorten decode rounds without changing MTP, mixed-batch GDP handling or weights. |
+| R26 | Quantize only the draft head to INT4 and gather small BF16 draft shards before widening | Reduce draft weight reads and inter-GPU traffic without changing target verification. |
+
+## R26 results and scheduling choice
+
+R26 shortens the draft and verification cycle. Across eight matched solo
+requests, generation rose from 142.9 to 149.6 tok/s (+4.6%) even though yield
+fell from 1.96 to 1.93 tokens per round. Rounds shortened from 13.69 to
+12.89 ms. With four active 10K streams, rounds fell from 19.39 to 18.62 ms.
+
+Both builds used the 48 GiB RAM cache. Prompts were uncached, with 1,024
+output tokens per request and the sampling and timing method below. Counts
+are requests or simultaneous groups per build. Rates are aggregate tok/s;
+finish time includes prefill and the last stream's output.
+
+| Input per request | Count | Prefill R25 → R26 | Decode R25 → R26 | Mean finish R25 → R26 |
+| --- | ---: | ---: | ---: | ---: |
+| Solo 16K | 4 | 8,807 → 8,459 | 144.0 → 152.0 | 8.98 → 8.68 s |
+| Solo 65K | 2 | 10,694 → 10,719 | 141.4 → 147.4 | 13.38 → 13.07 s |
+| Solo 164K | 2 | 10,288 → 11,234 | 142.5 → 147.0 | 23.12 → 21.56 s |
+| Four × 10K | 4 | 8,394 → 8,457 | 406.1 → 418.1 | 14.98 → 14.57 s |
+| Four × 65K | 1 | 11,279 → 11,052 | 403.6 → 410.6 | 33.17 → 33.57 s |
+
+One slow R25 164K prefill and one slow R26 16K prefill are included. The
+other R25 164K run reached 11,357 tok/s. These small samples do not establish
+a solo prefill improvement.
+
+### Why limit a competing prefill to 6,144 tokens?
+
+The goal is to let a short request start while another agent reads a long
+prompt. In the mixed test, a 65K prompt arrived 550 ms into a streaming
+reply, then a short request arrived 320 ms later. The two pre-R26 columns
+use the **same** INT4 and BF16 transport build, changing only the threshold.
+All columns keep the 8,192-token batch budget. Only the last two columns
+isolate scheduling; the table above uses the final R26 implementation.
+
+| Measurement | R25 uncapped | Pre-R26 uncapped | Pre-R26 capped at 6,144 |
+| --- | ---: | ---: | ---: |
+| Short request to first token | 6.07 s | 6.22 s | 2.67 s |
+| Long reader to first token | 6.40 s | 6.56 s | 7.04 s |
+| Ongoing reply, first to last token | 13.18 s | 12.64 s | 13.21 s |
+| Four × 65K, first / last stream starts | 8.46 / 23.29 s | 8.45 / 23.24 s | 9.82 / 23.71 s |
+| Four × 65K, prefill tok/s | 11,279 | 11,302 | 11,076 |
+
+The cap saved the late request 3.55 s on average at a cost of about half a
+second each for the other two requests. It delayed the first of four long
+replies by 1.37 s. We ran four mixed trials and two four-prompt groups per
+pre-R26 setting; R25 ran two and one. The 2% lower group prefill rate is
+an estimate, not a fixed penalty. The cap is inactive for solo work.
+
+For simultaneous long context rebuilds, consider uncapped scheduling. With
+four cold 261K prompts the first and last streams started at 25.66 and
+94.31 s on uncapped pre-R26 versus 32.19 and 97.60 s on capped final R26.
+This was one run each on different builds, not a scheduler-only comparison.
 
 ## Measure the same workload
 
-The final comparison used warm servers in R24, R25, R25, R24 order. Warm up
+The R25 comparison used warm servers in R24, R25, R25, R24 order. Warm up
 both solo and concurrent shapes. Use distinct uncached prompts, streaming,
 1,024 generated tokens per request, `ignore_eos=true`, temperature 1.0,
 `top_p=1.0`, `min_p=0.005` and matched seeds. Per build: 12 solo requests at
@@ -208,6 +274,14 @@ between the tables.
 
 ## Correctness checks and limits
 
+On R26, tool and vision checks passed and target scores matched R25 over
+3,386 positions in small batches. Exact lookup passed 32/32 greedy and
+32/32 sampled cases. Eight rotating sessions recalled 24/24 codes with
+99.85% prompt reuse on revisits. Four near-full prompts totaled 1,042,842
+input tokens; replay reused 99.86% and generated 1,024 tokens per stream at
+397.1 aggregate active tok/s without preemption. Target scoring does not
+establish identical draft proposals or sampled text.
+
 In sampled R24/R25 comparisons, 232,818,063,360 values matched with no observed
 differences. The unchanged mixed GDP path was not part of that count. Scoring
 matched on 24,570 positions; tool, vision and prefix-reuse checks passed.
@@ -231,8 +305,11 @@ path on gfx1100:
 | 1 | It expects Nano's activation to be unsupported by the shared MoE code, but `6a8840d` added that support. |
 
 Another 1,098 cases were skipped, mostly because they require CUDA or gfx950;
-all 871 `rocm_fp32_router_gemm` cases are gfx950-only. This rerun covered R25
-only. To reproduce the count, run these files:
+all 871 `rocm_fp32_router_gemm` cases are gfx950-only. On R26 the same files
+had 208 passes, 18 failures and 1,099 skips. The eight-GPU case skipped;
+the other three model cases failed on both builds (one Triton compilation
+error and two missing offline snapshots). The other 15 failures matched R25.
+Run these files:
 
 - `tests/kernels/moe/test_ocp_mx_moe.py`
 - `tests/kernels/test_gate_linear_rocm_dispatch.py`
@@ -244,6 +321,10 @@ enabled. `test_mxfp4_loading_and_execution_moe` downloads configuration and
 tokenizer files, so unset `HF_HUB_OFFLINE` for it unless they are cached. The
 Quark emulation tests compile an extension on first use; if that fails, add the
 ROCm `include` and `lib` directories to `CPATH` and `LIBRARY_PATH`.
+
+In `tests/v1/worker/test_gpu_draft_lm_head.py`, all five new INT4 and shard
+ordering cases passed. Four existing FP8 cases failed on both builds because
+no supported FP8 kernel was available, and four NVFP4 cases skipped.
 
 The `ty` pre-commit hook also fails. It reports 21 diagnostics: 5 warnings and
 16 static type errors, 9 of them from the original release and 7 from the RDNA3

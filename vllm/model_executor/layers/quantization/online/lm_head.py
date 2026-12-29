@@ -69,6 +69,7 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
     """
 
     supports_lm_head = True
+    casts_to_head_dtype: bool = False
     scheme: ClassVar[str]
     """The weight name in `QUANT_KEY_NAMES`, for logs and errors."""
     weight_type: ClassVar[ScalarType]
@@ -262,10 +263,23 @@ _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
 }
 
 
-def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
+DraftHeadQuantization = Literal["fp8", "nvfp4", "int4_per_group_32_asym"]
+
+
+def lm_head_quant_method(quantization: DraftHeadQuantization) -> OnlineLinearBase:
     """The online method of a `quantization` lm_head, for a drafter that builds
     its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
     sharing the target's."""
+    if quantization == "int4_per_group_32_asym":
+        # Imported lazily: int4 subclasses `OnlineLMHeadMethodBase`.
+        from vllm.model_executor.layers.quantization.online.int4 import (
+            Int4PerGroup32AsymLMHeadMethod,
+        )
+
+        method = Int4PerGroup32AsymLMHeadMethod()
+        # Drafts only: the target verifies with its own full-precision head.
+        method.casts_to_head_dtype = True
+        return method
     return _LM_HEAD_METHODS[quantization]()
 
 
@@ -275,7 +289,9 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+def _quantize_copy(
+    lm_head: ParallelLMHead, quantization: DraftHeadQuantization
+) -> ParallelLMHead:
     if (
         not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
@@ -299,10 +315,13 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
+            quant_method=lm_head_quant_method(quantization),
         )
-    # Never loaded: a new param sharing the source storage, never a copy of it.
-    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
+    if isinstance(head.quant_method, OnlineLMHeadMethodBase):
+        # Register a separate packed parameter without replacing the shared weight.
+        head.tie_weights(lm_head)
+    else:
+        head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
     head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
@@ -314,18 +333,20 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
 # module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDictionary()
+_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, DraftHeadQuantization]] = (
+    WeakKeyDictionary()
+)
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
+    lm_head: ParallelLMHead, quantization: DraftHeadQuantization
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
     "fp8" uses per-row weight and per-token activation scales on the platform's
-    FP8 linear kernel; "nvfp4" is weight-only on the
-    platform's W4A16 kernel. `lm_head` is left
-    unchanged and no bf16 copy of its weight is made. The copy is derived state:
+    FP8 linear kernel; "nvfp4" and "int4_per_group_32_asym" are weight-only
+    on the platform's W4A16 kernel. `lm_head` is left unchanged and no bf16
+    copy of its weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
     """
     head = _quantize_copy(lm_head, quantization)

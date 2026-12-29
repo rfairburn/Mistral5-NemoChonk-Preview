@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.logits_processor import (
+    LogitsProcessor,
+    _unpack_draft_shards,
+)
+from vllm.model_executor.layers.quantization.online.int4 import (
+    Int4PerGroup32AsymLMHeadMethod,
+)
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
@@ -77,6 +83,55 @@ def test_tracks_bf16_head_through_logits_processor(
     top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
     assert rel_err < max_rel_err
     assert top1 > min_top1
+
+
+@requires_cuda
+def test_only_int4_draft_head_widens_bf16_projection(
+    default_vllm_config, dist_init, monkeypatch
+):
+    target = _target_head(monkeypatch)
+    original = target.weight.detach().clone()
+    draft = quantized_lm_head_copy(target, "int4_per_group_32_asym")
+    assert isinstance(draft.quant_method, Int4PerGroup32AsymLMHeadMethod)
+    hidden = original[:4]
+    projected = draft.quant_method.apply(draft, hidden)
+    assert projected.dtype == torch.bfloat16
+    processor = LogitsProcessor(VOCAB)
+    processor.head_dtype = torch.float32
+    logits = processor(draft, hidden)
+    assert logits is not None and logits.dtype == torch.float32
+    expected = projected[:, :VOCAB].float()
+    assert torch.equal(logits.view(torch.int32), expected.view(torch.int32))
+    torch.testing.assert_close(target.weight, original, rtol=0, atol=0)
+
+    ordinary = ParallelLMHead(
+        VOCAB,
+        HIDDEN,
+        params_dtype=torch.bfloat16,
+        disable_tp=True,
+        quant_method=Int4PerGroup32AsymLMHeadMethod(),
+    )
+    ordinary.tie_weights(target)
+    ordinary.quant_method.process_weights_after_loading(ordinary)
+    with pytest.raises(ValueError, match="unquantized"):
+        processor(ordinary, hidden)
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+def test_unpack_draft_shards_preserves_row_and_rank_order(rows):
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    shards = torch.randn(
+        4 * rows, 65536, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    shards[0, 0] = -0.0
+    shards[-1, -1] = 1e10
+    expected = torch.cat(shards.chunk(4), dim=1).float()
+    output = torch.empty_like(expected)
+
+    _unpack_draft_shards[(128, 4 * rows)](shards, output, rows, 512)
+
+    assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
 
 
 @requires_cuda

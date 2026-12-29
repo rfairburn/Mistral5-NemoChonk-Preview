@@ -75,10 +75,12 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 - If your model does not support MTP, use another method such as EAGLE or draft
   model speculation.
 - When the MTP head shares the target's unquantized lm_head (most MTP models),
-  `"draft_lm_head_quantization": "fp8"` or `"nvfp4"` in `--speculative-config`
-  gives the drafter a quantized copy of that head (Model Runner V2). The target
-  still verifies with its own head, so outputs are unchanged; only the
-  acceptance length can move. It helps most on bandwidth-bound GPUs with a
+  set `draft_lm_head_quantization` in `--speculative-config` to `"fp8"`, `"nvfp4"`
+  or `"int4_per_group_32_asym"` to give the drafter a quantized copy (Model
+  Runner V2). The INT4 option uses asymmetric groups of 32 and supports
+  widening draft logits to FP32. The target still verifies with its own head.
+  Acceptance and individual sampled sequences can change. Quantizing the
+  draft head helps most on bandwidth-bound GPUs with a
   large vocabulary. The copy costs about one byte (FP8) or 0.56 bytes (NVFP4)
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
   counted in the model weights, so with `--kv-cache-memory-bytes` leave room

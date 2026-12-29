@@ -41,6 +41,26 @@ def _ml5_fp32_head(x, weight, out, m):
     tl.store(out + rows[:, None] * 65536 + cols[None, :], acc, rows[:, None] < m)
 
 
+@triton.jit
+def _unpack_draft_shards(shards, output, rows, BLOCK: tl.constexpr):
+    tile = tl.program_id(0)
+    shard = tl.program_id(1)
+    row = shard // 4
+    rank = shard % 4
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(shards + (rank * rows + row) * 65536 + col)
+    tl.store(output + shard * 65536 + col, x.to(tl.float32))
+
+
+def _draft_gather(local: torch.Tensor) -> torch.Tensor:
+    rows = local.shape[0]
+    assert local.shape == (rows, 65536) and local.is_contiguous()
+    shards = tensor_model_parallel_all_gather(local, dim=0)
+    logits = local.new_empty((rows, 262144), dtype=torch.float32)
+    _unpack_draft_shards[(128, 4 * rows)](shards, logits, rows, 512)
+    return logits
+
+
 @cache
 def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | None:
     """FlashInfer's radix top-k, or None for torch.topk.
@@ -181,10 +201,14 @@ class LogitsProcessor(PluggableLayer):
         if not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
         ):
-            raise ValueError(
-                "A head_dtype different from the model dtype is only "
-                "supported for an unquantized lm_head."
-            )
+            if not getattr(lm_head.quant_method, "casts_to_head_dtype", False):
+                raise ValueError(
+                    "A head_dtype different from the model dtype is only "
+                    "supported for an unquantized lm_head."
+                )
+            return lm_head.quant_method.apply(
+                lm_head, hidden_states, bias=embedding_bias
+            ).to(self.head_dtype)
         if (
             self.head_dtype == torch.float32
             and (current_platform.is_cuda_alike() or current_platform.is_xpu())
@@ -230,6 +254,23 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
+        if (
+            self._use_ml5_head
+            and getattr(lm_head.quant_method, "casts_to_head_dtype", False)
+            and self.use_all_gather
+            and not skip_gather
+            and lm_head.tp_size == 4
+            and lm_head.num_embeddings_per_partition == 65536
+            and self.vocab_size == self.org_vocab_size == 262144
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 4
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            # Transport the draft projection before widening to FP32.
+            local = lm_head.quant_method.apply(
+                lm_head, hidden_states, bias=embedding_bias
+            )
+            return _draft_gather(local)
         # Get the logits for the next tokens.
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if skip_gather:
