@@ -1432,7 +1432,10 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/q_gemm_rdna3_wmma.cu"
       "csrc/rocm/moe_q_gemm_rdna3.cu"
       "csrc/rocm/moe_q4_wmma_rdna3.cu"
-      "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu")
+      "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu"
+      "csrc/rocm/ml5_rdna3.cu")
+    include(cmake/rocm_ml5_rdna3.cmake)
+    ml5_rdna3_target(_rocm_C_ml5_rdna3)
   endif()
 
   set(VLLM_ROCM_HAS_GFX115X OFF)
@@ -1471,6 +1474,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     WITH_SOABI)
 
   if(VLLM_ROCM_HAS_GFX1100)
+    target_link_libraries(_rocm_C PRIVATE _rocm_C_ml5_rdna3)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX1100)
   endif()
   if(VLLM_ROCM_HAS_GFX115X)

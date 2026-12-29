@@ -8,8 +8,11 @@ import os
 import torch
 
 from vllm.distributed import get_tp_group
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import current_stream
+
+logger = init_logger(__name__)
 
 _MIXED_ROWS = (8067, 8070, 8073)
 _GDP_ROWS = (8064, *_MIXED_ROWS)
@@ -21,6 +24,40 @@ _PROBES = (
     (-228, 182, 203, 81),
 )
 _PREFIX = 1 << 23  # Two full four-rank SIMPLE loops in BF16 elements.
+
+
+def make_mixer_stream(dcp_size: int) -> torch.cuda.Stream:
+    """With static HIP queues, avoid serializing the mixer on the main queue."""
+    if (
+        dcp_size != 4
+        or os.getenv("DEBUG_HIP_DYNAMIC_QUEUES") != "0"
+        or not hasattr(torch.ops._rocm_C, "ml5_sample_queue_rdna3")
+    ):
+        return torch.cuda.Stream()
+
+    sample = torch.ops._rocm_C.ml5_sample_queue_rdna3
+    main = torch.cuda.current_stream()
+    arch = torch.cuda.get_device_properties(main.device).gcnArchName
+    if arch.partition(":")[0] != "gfx1100" or torch.cuda.is_current_stream_capturing():
+        return torch.cuda.Stream()
+    ids = torch.zeros(2, dtype=torch.int64, device=main.device)
+    sample(ids[:1])
+    first = torch.cuda.Stream(device=main.device)
+    for i in range(8):
+        side = first if i == 0 else torch.cuda.Stream(device=main.device)
+        side.wait_stream(main)
+        try:
+            with torch.cuda.stream(side):
+                sample(ids[1:])
+        finally:
+            main.wait_stream(side)
+        if ((ids[0] != ids[1]) & (ids != 0).all()).item():
+            return side
+
+    logger.warning_once(
+        "No distinct HIP queue found for the ML5 mixer; using the first stream."
+    )
+    return first
 
 
 def _channel_start(rows: int) -> int:

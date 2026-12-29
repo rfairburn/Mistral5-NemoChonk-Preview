@@ -50,6 +50,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int output_topk, int block_size_m, bool use_v2_format) -> ()");
   rocm_ops.impl("moe_q4_wmma_gemm_rdna3", torch::kCUDA,
                 &moe_q4_wmma_gemm_rdna3);
+
+  // ML5 router GEMV, x BF16 [1..16, 3072] -> FP32 [m, 512]. `packed` holds the
+  // BF16 bits of the [512, 3072] weight as int32 [16, 384, 32, 4].
+  rocm_ops.def("ml5_router_gemv_rdna3(Tensor x, Tensor packed) -> Tensor");
+  rocm_ops.impl("ml5_router_gemv_rdna3", torch::kCUDA, &ml5_router_gemv_rdna3);
+
+  // Writes the identity of the current stream's hardware queue to `slot`.
+  rocm_ops.def("ml5_sample_queue_rdna3(Tensor(a!) slot) -> ()");
+  rocm_ops.impl("ml5_sample_queue_rdna3", torch::kCUDA,
+                &ml5_sample_queue_rdna3);
 #endif
 
 #ifdef VLLM_ROCM_GFX11

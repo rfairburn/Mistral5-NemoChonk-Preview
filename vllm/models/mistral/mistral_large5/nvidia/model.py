@@ -1428,7 +1428,11 @@ class MistralLarge5Model(nn.Module):
                 and not parallel_config.enable_expert_parallel
                 and vllm_config.lora_config is None
             ):
-                mixer_stream = torch.cuda.Stream()
+                from .rdna_handoff import make_mixer_stream
+
+                mixer_stream = make_mixer_stream(
+                    parallel_config.decode_context_parallel_size
+                )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs),

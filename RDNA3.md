@@ -2,7 +2,7 @@
 
 This fork targets low latency for one interactive user without giving up
 long-prompt throughput or four concurrent 262,144-token sequences. The reference
-is R26 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
+is R27 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
 Nano's original checkpoint, including the MXFP4 routed experts and built-in
 multi-token predictor (MTP). Only the drafter's copy of the output projection
 is quantized at load time. No converted weights or separate draft model are
@@ -16,17 +16,18 @@ cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
 monitor memory and junction temperatures, especially for long prefills.
 
 The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
-with the R26 Python package overlaid. R26 changes no native sources relative to
-that base. The following is a portable reconstruction: build the wheel directly
-from R26 instead of maintaining an overlay. It pins the main dependencies, not
-every transitive package. The reference used `uv` 0.13.17, the ROCm 10.0 HIP
-compiler and RCCL 2.30.4. Install the matching driver and development tools first.
+with the R27 Python package and rebuilt `_rocm_C` extension overlaid. A
+Python-only update to that wheel lacks both new HIP operations. Build the wheel
+directly from R27 to reproduce the setup without an overlay. The commands pin
+the main dependencies, not every transitive package. The reference used
+`uv` 0.13.17, the ROCm 10.0 HIP compiler and RCCL 2.30.4. Install the matching
+driver and development tools first.
 
 ```bash
 set -euo pipefail
 git clone --branch feature/nemochonk-rdna3-r4 \
-  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r26
-cd nemo-r26
+  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r27
+cd nemo-r27
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
 export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
 export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
@@ -68,13 +69,13 @@ tested device order, not a universal optimum. Adjust both masks together.
 MODEL=$(hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --revision 734979ee6f2e51b194a223139ce58b00f7a6dde2)
 export HIP_VISIBLE_DEVICES=0,1,3,2 CUDA_VISIBLE_DEVICES=0,1,3,2
-unset NCCL_PROTO NCCL_ALGO
-export NCCL_TUNER_PLUGIN=none
+unset NCCL_PROTO NCCL_ALGO GPU_MAX_HW_QUEUES
+export DEBUG_HIP_DYNAMIC_QUEUES=0 NCCL_TUNER_PLUGIN=none
 export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r26-gfx1100"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r27-gfx1100"
 export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
 export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
 vllm serve "$MODEL" \
@@ -98,7 +99,7 @@ vllm serve "$MODEL" \
 - Tensor parallelism splits the model over four GPUs. Decode context parallelism
   shards the attention cache across **those same four GPUs**, not another four.
   The 8,192-token scheduler budget chunks long prefills; it is not the context limit.
-- R26 reserves room for competing requests by limiting each long prefill to
+- The scheduler reserves room for competing requests by limiting each long prefill to
   6,144 tokens per step under contention. A solo request can use all 8,192.
   This lets a short request start sooner during a long read, but can delay
   the first response when several long prompts arrive together. Omit
@@ -124,6 +125,14 @@ vllm serve "$MODEL" \
   full CPU threads) to 2% when idle, and from about 360% to 190% during
   inference, with no clear change in speed. Use it for normal operation; unset
   it when using ROCm profiling tools, which may need that registration.
+- Set `DEBUG_HIP_DYNAMIC_QUEUES=0` only for this server, before HIP starts.
+  On ROCm 10.0 this keeps stream-to-queue assignments stable. The model tries
+  up to eight normal-priority streams at startup to find a mixer queue distinct
+  from the main queue. It does not increase the hardware queue count or reserve
+  a queue. If none is distinct, the first stream is used. This targets eager
+  prefill overlap, not graph placement. Unset the variable to restore dynamic
+  assignment. Static assignment alone can serialize both streams, so also
+  unset it when reverting to an older build.
 - The drafter stores a separate asymmetric INT4 head with one scale and zero
   point per 32 weights. Allow about 111 MiB extra per GPU for this copy.
   On the four-card decode path, ranks exchange BF16 draft logits before
@@ -162,6 +171,49 @@ as much as the fast path.
 | `1ea52a2` (R24) | Change sparse FP8 decode workgroup geometry | Reduce register spills without changing split boundaries or merge order. |
 | `970a8a1` (R25) | Fuse expert activation with pair compaction, move router conversion into the kernel and remove redundant output copies | Shorten decode rounds without changing MTP, mixed-batch GDP handling or weights. |
 | R26 | Quantize only the draft head to INT4 and gather small BF16 draft shards before widening | Reduce draft weight reads and inter-GPU traffic without changing target verification. |
+| R27 | Pack exact router weight bits for ordered FP32 decode and select the mixer stream at startup | Cut router memory traffic and avoid serializing prefill work on one HIP queue. |
+
+## R27 router and stream placement
+
+The 512 × 3,072 routers keep their original FP32 weights. At load time the
+model checks that every weight has zero low 16 bits. Only then does it pack
+pairs of upper halves for decode, using 3 MiB per gate (87 MiB per GPU for
+29 gates). The HIP kernel restores each FP32 value and accumulates in the
+same order as the Triton kernel. It handles 1–16 BF16 input rows on gfx1100.
+Prefill and ineligible gates retain the previous paths. Compatible reloads
+refill the same allocation for graph replay. An inexact FP32 reload falls
+back to the original router before capture. After capture it requires a
+restart because the graph still references the packed weights.
+
+In a separate instrumented run, all four ranks captured the native kernel for
+29 gates at both 3 and 12 rows. During prefill, 252 of 2,968 sampled R26
+mixer/expert pairs shared a hardware queue and serialized. On R27 all 3,024
+pairs overlapped on distinct queues. Across ten uncached 65K prompts, pooled
+prefill rose from 10,627 to 10,954 tok/s. The range narrowed from
+9,459–10,979 to 10,928–10,993. These runs measure prefill consistency, not
+how queues are assigned during graph replay. Each GPU still had five compute
+queues including the runtime utility queue, with median idle utilization 0%.
+
+### R27 results
+
+Three fresh server starts per build, each with four solo requests, two groups
+of four 10K prompts and one group of four 65K prompts. Each reply generated
+1,024 tokens. Rates pool tokens and time across starts. Four-way decode counts
+only intervals with all four generating; finish time includes prefill and drain.
+Both builds used the same 6,144 competing-prefill cap and probabilistic MTP2.
+
+| Workload | Prefill tok/s R26 → R27 | Decode tok/s R26 → R27 | Round ms R26 → R27 | Mean finish s R26 → R27 |
+| --- | ---: | ---: | ---: | ---: |
+| Solo, 16K–164K | 10,380 → 10,831 | 151.9 → 154.7 | 12.85 → 12.49 | 13.06 → 12.68 |
+| Four × 10K | 8,160 → 8,338 | 418.8 → 432.5 | 18.46 → 17.95 | 14.69 → 14.24 |
+| Four × 65K | 11,107 → 11,223 | 411.8 → 425.0 | 18.77 → 18.27 | 33.48 → 32.93 |
+
+Solo yield fell from 1.953 to 1.934 tokens per round. At 164K alone, rounds
+were 2.8% shorter but generation fell from 153.6 to 152.1 tok/s. Across six
+mixed trials, the late request's mean time to first token fell from 2.70 to
+2.60 s and the reader's from 7.07 to 6.77 s. The lead reply finished in
+12.74 instead of 13.23 s after its first token. Its mean longest pause fell
+from 613 to 589 ms. These are small samples, not latency guarantees.
 
 ## R26 results and scheduling choice
 
@@ -274,6 +326,22 @@ between the tables.
 
 ## Correctness checks and limits
 
+R27 matched R26's target scores across 3,386 positions, tool, vision and
+prefix checks. The native router matched Triton bit for bit for all 29
+checkpoint gates at 1–16 rows. Both full lookup runs on the final build
+were exact on 32 greedy and 32 sampled cases each. A prior integration
+revision missed one greedy case. That case was exact on R26 and final R27
+in 32 four-way and eight solo repeats each; the miss remains unexplained.
+A separate diagnostic ran both routers on the same live inputs during lookup
+and replay. All 282,943,488 FP32 values per rank matched bit for bit on four
+ranks. This checks the router, not determinism of the whole engine.
+
+R27 recalled 24/24 codes across eight rotating sessions with 99.85% prompt
+reuse on revisits. In one near-full run per build, four prompts totaled
+1,042,842 tokens. The fourth reply started at 97.60 s on R26 and 95.85 s
+on R27. Replay reused 1,041,408 tokens and generated four 1,024-token replies
+without preemption at 397.1 vs 418.4 aggregate active tok/s.
+
 On R26, tool and vision checks passed and target scores matched R25 over
 3,386 positions in small batches. Exact lookup passed 32/32 greedy and
 32/32 sampled cases. Eight rotating sessions recalled 24/24 codes with
@@ -309,7 +377,8 @@ all 871 `rocm_fp32_router_gemm` cases are gfx950-only. On R26 the same files
 had 208 passes, 18 failures and 1,099 skips. The eight-GPU case skipped;
 the other three model cases failed on both builds (one Triton compilation
 error and two missing offline snapshots). The other 15 failures matched R25.
-Run these files:
+R27 added nine passing gate tests (217 passes, the same 18 failures and
+1,099 skips). Run these files:
 
 - `tests/kernels/moe/test_ocp_mx_moe.py`
 - `tests/kernels/test_gate_linear_rocm_dispatch.py`
@@ -324,7 +393,8 @@ ROCm `include` and `lib` directories to `CPATH` and `LIBRARY_PATH`.
 
 In `tests/v1/worker/test_gpu_draft_lm_head.py`, all five new INT4 and shard
 ordering cases passed. Four existing FP8 cases failed on both builds because
-no supported FP8 kernel was available, and four NVFP4 cases skipped.
+no supported FP8 kernel was available, and four NVFP4 cases skipped. R27
+matched R26 on all 13 cases.
 
 The `ty` pre-commit hook also fails. It reports 21 diagnostics: 5 warnings and
 16 static type errors, 9 of them from the original release and 7 from the RDNA3

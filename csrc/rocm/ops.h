@@ -31,6 +31,11 @@ void moe_q4_wmma_gemm_rdna3(torch::Tensor a, torch::Tensor c, torch::Tensor w,
                             int64_t output_topk, int64_t block_size_m,
                             bool use_v2_format);
 
+// gfx1100 only: ordered FP32 router GEMV, and the queue identity of the current
+// stream.
+at::Tensor ml5_router_gemv_rdna3(const at::Tensor& x, const at::Tensor& packed);
+void ml5_sample_queue_rdna3(const at::Tensor& slot);
+
 void moe_w4a8_decode_rdna3(
     at::Tensor& out, const at::Tensor& x, const at::Tensor& topk_ids,
     const at::Tensor& topk_weights, const std::optional<at::Tensor>& expert_map,

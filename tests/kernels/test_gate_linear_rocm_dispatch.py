@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Platform-agnostic eligibility tests for GateLinear's ROCm router GEMMs.
+"""Eligibility and gfx1100 decode tests for GateLinear's ROCm router GEMMs.
 
-These assert the dispatch flags directly, so they run device-free by mocking
+Eligibility tests assert the dispatch flags directly and run device-free by mocking
 the platform predicates. `allow_cublas_router_gemm` selects the
 bf16xbf16->fp32 `torch.mm` epilogue, while `allow_fp32_router_gemm` selects
 the gfx950 low-M kernel with fp32 weights and output.
@@ -12,6 +12,7 @@ term; a biased gate must fall back so the bias is not silently dropped.
 """
 
 import inspect
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -370,3 +371,161 @@ def test_rocm_bf16x3_dispatch_uses_aiter_below_min_tokens(
     out = gate_linear_mod.rocm_bf16x3_router_gemm_dispatch_impl(x, w, split)
     assert out.shape == (m, 128) and out.dtype == torch.float32
     assert calls == ([] if path == "linear" else [path])
+
+
+def test_ml5_pack_preserves_payloads():
+    weight = torch.empty_strided((512, 3072), (3104, 1), dtype=torch.float32)
+    bits = weight.view(torch.int32)
+    bits.random_(-32768, 32768, generator=torch.Generator().manual_seed(41))
+    bits <<= 16
+    packed = gate_linear_mod._pack_ml5_weight(weight)
+    assert packed is not None and packed.is_contiguous()
+    assert packed.shape == (16, 384, 32, 4) and packed.dtype == torch.int32
+    payloads = packed.transpose(1, 2).reshape(512, -1).view(torch.int16)
+    assert torch.equal(payloads, weight.view(torch.int16)[:, 1::2])
+    bits[-1, -1] |= 1
+    assert gate_linear_mod._pack_ml5_weight(weight) is None
+
+
+def test_ml5_router_mm_fake():
+    x = torch.empty(4, 3072, dtype=torch.bfloat16, device="meta")
+    weight = torch.empty(512, 3072, dtype=torch.float32, device="meta")
+    packed = torch.empty(16, 384, 32, 4, dtype=torch.int32, device="meta")
+    for args in ((x, weight), (x, weight, packed)):
+        out = torch.ops.vllm.ml5_router_mm(*args)
+        assert out.shape == (4, 512) and out.dtype == torch.float32
+
+
+def _on_gfx1100() -> bool:
+    if not gate_linear_mod.current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1100
+
+    return on_gfx1100()
+
+
+@pytest.mark.skipif(not _on_gfx1100(), reason="ML5 decode requires ROCm gfx1100")
+class TestML5Router:
+    @pytest.fixture
+    def gate(self, dist_init, monkeypatch, request):
+        text = SimpleNamespace(model_type=getattr(request, "param", "mistral_large5"))
+        config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text))
+        monkeypatch.setattr(
+            gate_linear_mod, "get_current_vllm_config_or_none", lambda: config
+        )
+        torch.manual_seed(41)
+        return GateLinear(
+            3072,
+            512,
+            params_dtype=torch.float32,
+            out_dtype=torch.float32,
+            return_bias=False,
+        ).cuda()
+
+    @pytest.fixture
+    def packed_gate(self, gate):
+        weight = torch.randn(512, 3072, dtype=torch.bfloat16, device="cuda").float()
+        gate.weight_loader(gate.weight, weight)
+        gate.quant_method.process_weights_after_loading(gate)
+        gate.process_weights_after_loading()
+        assert torch.equal(gate.weight.view(torch.int32), weight.view(torch.int32))
+        assert gate.weight.stride() == (3104, 1)
+        return gate
+
+    @pytest.mark.parametrize("gate", ["other"], indirect=True)
+    def test_non_ml5_gate(self, packed_gate):
+        assert packed_gate._ml5_packed_weight is None
+
+    def test_cpu_offload(self, gate):
+        from vllm.model_executor.model_loader.utils import device_loading_context
+        from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+        gate.cpu()
+        gate.weight_loader(gate.weight, torch.zeros_like(gate.weight))
+        with device_loading_context(gate, torch.device("cuda")):
+            gate.quant_method.process_weights_after_loading(gate)
+        finalize_model_weights(gate)
+        assert gate.weight.device.type == "cpu"
+        assert gate._ml5_packed_weight is None
+
+    @torch.inference_mode()
+    def test_decode_bits(self, packed_gate):
+        gate = packed_gate
+        x = torch.randn(16, 3072, dtype=torch.bfloat16, device="cuda")
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as profiler:
+            outputs = [gate(x[:m]) for m in range(1, 17)]
+        counts = {event.key: event.count for event in profiler.key_averages()}
+        assert counts["_rocm_C::ml5_router_gemv_rdna3"] == 16
+        for m, out in enumerate(outputs, 1):
+            expected = torch.ops.vllm.ml5_router_mm(x[:m], gate.weight)
+            assert out.dtype == torch.float32
+            assert torch.equal(out.view(torch.int32), expected.view(torch.int32)), m
+
+    @torch.inference_mode()
+    def test_eager_reload_falls_back(self, packed_gate):
+        from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+        gate = packed_gate
+        x = torch.randn(4, 3072, dtype=torch.bfloat16, device="cuda")
+        assert gate._ml5_packed_weight is not None
+        gate(x)
+        weight = torch.randn_like(gate.weight)
+        gate.weight_loader(gate.weight, weight)
+        finalize_model_weights(gate)
+        assert gate._ml5_packed_weight is None
+        expected = torch.ops.vllm.ml5_router_mm(x, gate.weight)
+        assert torch.equal(gate(x).view(torch.int32), expected.view(torch.int32))
+
+    @torch.inference_mode()
+    def test_graph_reload(self, packed_gate):
+        from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+        gate = packed_gate
+        ptr = gate._ml5_packed_weight.data_ptr()
+        x = torch.randn(4, 3072, dtype=torch.bfloat16, device="cuda")
+        gate(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = gate(x)
+        x.normal_()
+        graph.replay()
+        expected = torch.ops.vllm.ml5_router_mm(x, gate.weight)
+        assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+
+        weight = -gate.weight
+        gate.weight_loader(gate.weight, weight)
+        gate.quant_method.process_weights_after_loading(gate)
+        finalize_model_weights(gate)
+        assert gate._ml5_packed_weight.data_ptr() == ptr
+        graph.replay()
+        expected = torch.ops.vllm.ml5_router_mm(x, gate.weight)
+        assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+
+        gate.weight.data.copy_(-weight)
+        finalize_model_weights(gate)
+        assert gate._ml5_packed_weight.data_ptr() == ptr
+        graph.replay()
+        expected = torch.ops.vllm.ml5_router_mm(x, gate.weight)
+        assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+
+        weight.view(torch.int32)[0, 0] |= 1
+        gate.weight_loader(gate.weight, weight)
+        with pytest.raises(ValueError, match="Incompatible reload"):
+            finalize_model_weights(gate)
+
+    @pytest.mark.parametrize("single_bit", [False, True])
+    @torch.inference_mode()
+    def test_inexact_weight_falls_back(self, gate, single_bit):
+        weight = torch.randn(512, 3072, dtype=torch.float32, device="cuda")
+        if single_bit:
+            weight = weight.bfloat16().float()
+            weight.view(torch.int32)[-1, -1] |= 1
+        gate.weight_loader(gate.weight, weight)
+        gate.quant_method.process_weights_after_loading(gate)
+        gate.process_weights_after_loading()
+        assert gate._ml5_packed_weight is None
+        x = torch.randn(4, 3072, dtype=torch.bfloat16, device="cuda")
+        expected = torch.ops.vllm.ml5_router_mm(x, gate.weight)
+        assert torch.equal(gate(x).view(torch.int32), expected.view(torch.int32))

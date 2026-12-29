@@ -44,7 +44,18 @@ def _ml5_decode_router(
     tl.store(out + rows[:, None] * 512 + cols[None, :], acc, mask=rows[:, None] < M)
 
 
-def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _pack_ml5_weight(weight: torch.Tensor) -> torch.Tensor | None:
+    bits = weight.view(torch.int32)
+    if (bits & 0xFFFF).any():
+        return None
+    # Pair adjacent BF16 payloads (even K low), then interleave 32 experts.
+    pairs = ((bits[:, ::2] >> 16) & 0xFFFF) | bits[:, 1::2]
+    return pairs.view(16, 32, 384, 4).transpose(1, 2).contiguous()
+
+
+def _router_mm(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None = None
+) -> torch.Tensor:
     if x.shape[0] < 512:
         if (
             1 <= x.shape[0] <= 16
@@ -63,6 +74,17 @@ def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             from vllm.platforms.rocm import on_gfx1100
 
             if on_gfx1100():
+                if (
+                    packed is not None
+                    and x.dtype == torch.bfloat16
+                    and packed.device == x.device
+                    and packed.dtype == torch.int32
+                    and packed.shape == (16, 384, 32, 4)
+                    and packed.is_contiguous()
+                    and x.data_ptr() % 4 == 0
+                    and packed.data_ptr() % 16 == 0
+                ):
+                    return torch.ops._rocm_C.ml5_router_gemv_rdna3(x, packed)
                 m = x.shape[0]
                 bn, bk = (8, 64) if m <= 4 else (16, 32)
                 out = x.new_empty((m, 512), dtype=torch.float32)
@@ -72,11 +94,12 @@ def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
                 return out
         return torch.nn.functional.linear(x.to(weight.dtype), weight)
     import ctypes as c
+
     if not hasattr(_router_mm, "fn"):
         lib = c.CDLL("librocblas.so.5")
         fn = lib.rocblas_sgemm
         v, i = c.c_void_p, c.c_int
-        fn.argtypes = [v,i,i,i,i,i,v,v,i,v,i,v,v,i]
+        fn.argtypes = [v, i, i, i, i, i, v, v, i, v, i, v, v, i]
         _router_mm.fn = fn
         print("Round4 FP32 rocBLAS router", x.shape[0], weight.stride(), flush=True)
     a = x.contiguous()
@@ -84,20 +107,36 @@ def _router_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     assert weight.dtype == a.dtype == torch.float32 and weight.shape[1] == a.shape[1]
     if weight.stride(1) != 1 or weight.stride(0) < weight.shape[1]:
         return torch.nn.functional.linear(a, weight)
-    code = _router_mm.fn(torch.cuda.current_blas_handle(), 112, 111, weight.shape[0],
-                         a.shape[0], a.shape[1], c.byref(c.c_float(1)), weight.data_ptr(),
-                         weight.stride(0), a.data_ptr(), a.shape[1], c.byref(c.c_float(0)),
-                         out.data_ptr(), out.shape[1])
+    code = _router_mm.fn(
+        torch.cuda.current_blas_handle(),
+        112,
+        111,
+        weight.shape[0],
+        a.shape[0],
+        a.shape[1],
+        c.byref(c.c_float(1)),
+        weight.data_ptr(),
+        weight.stride(0),
+        a.data_ptr(),
+        a.shape[1],
+        c.byref(c.c_float(0)),
+        out.data_ptr(),
+        out.shape[1],
+    )
     if code:
         raise RuntimeError(f"rocBLAS router SGEMM failed: {code}")
     return out
 
 
-def _router_mm_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _router_mm_fake(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None = None
+) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
 
 
-direct_register_custom_op(op_name="ml5_router_mm", op_func=_router_mm, fake_impl=_router_mm_fake)
+direct_register_custom_op(
+    op_name="ml5_router_mm", op_func=_router_mm, fake_impl=_router_mm_fake
+)
 
 
 @PluggableLayer.register("gate_linear")
@@ -259,6 +298,23 @@ class GateLinear(ReplicatedLinear):
         # Filled in by process_weights_after_loading. Not persistent: it is
         # derived from `weight` rather than loaded from a checkpoint.
         self.register_buffer("_bf16x3_weight", None, persistent=False)
+        self._ml5_packed_weight: torch.Tensor | None = None
+        self._ml5_pack_captured = False
+        self._ml5_weight_eligible = False
+        if (
+            current_platform.is_rocm()
+            and self._router_gemm_no_bias
+            and not batch_invariant
+            and (output_size, input_size) == (512, 3072)
+            and self.weight.dtype == torch.float32
+        ):
+            config = get_current_vllm_config_or_none()
+            if config is not None and config.model_config is not None:
+                text = getattr(config.model_config, "hf_text_config", None)
+                self._ml5_weight_eligible = getattr(text, "model_type", None) in (
+                    "mistral_large5",
+                    "mistral_large5_mtp",
+                )
         if self._rocm_bf16x3_weight_eligible:
             # Safe to swap after create_weights() because
             # UnquantizedLinearMethod holds no per-layer state. Asserted
@@ -296,6 +352,32 @@ class GateLinear(ReplicatedLinear):
         self._register_ll_fp32w_warmup()
         if self.allow_bf16x3_router_gemm and is_hopper:
             self._register_sm90_bf16x3_warmup()
+
+    def process_weights_after_loading(self) -> None:
+        # Wait until the loader has restored any CPU-offloaded weights.
+        if not self._ml5_weight_eligible:
+            return
+        weight = self.weight
+        packed = None
+        if (
+            weight.is_cuda
+            and not getattr(weight, "_vllm_is_uva_offloaded", False)
+            and weight.dtype == self.out_dtype == torch.float32
+            and weight.shape == (512, 3072)
+            and weight.stride() == (3104, 1)
+            and hasattr(torch.ops._rocm_C, "ml5_router_gemv_rdna3")
+        ):
+            arch = torch.cuda.get_device_properties(weight.device).gcnArchName
+            if arch.partition(":")[0] == "gfx1100":
+                packed = _pack_ml5_weight(weight)
+        old = self._ml5_packed_weight
+        if self._ml5_pack_captured and (
+            packed is None or old is None or packed.device != old.device
+        ):
+            raise ValueError(
+                "Incompatible reload of captured ML5 router; restart required"
+            )
+        refill_derived(self, "_ml5_packed_weight", packed)
 
     def _register_sm90_bf16x3_warmup(self) -> None:
         vllm_config = get_current_vllm_config_or_none()
@@ -466,9 +548,8 @@ class GateLinear(ReplicatedLinear):
             self.out_dtype is not None
             and self.is_unquantized
             and x.dtype != self.weight.dtype
-        ):
             # Small eager batches convert inside the decode router kernel.
-            if not (
+            and not (
                 not torch.compiler.is_compiling()
                 and current_platform.is_rocm()
                 and x.ndim == 2
@@ -476,13 +557,26 @@ class GateLinear(ReplicatedLinear):
                 and x.dtype == torch.bfloat16
                 and self.bias is None
                 and self.weight.shape == (512, 3072)
+            )
+        ):
+            x = x.to(self.weight.dtype)
+        if (
+            current_platform.is_rocm()
+            and self.is_unquantized
+            and self.bias is None
+            and self.weight.shape == (512, 3072)
+            and x.ndim == 2
+            and x.dtype in (torch.float32, torch.bfloat16)
+            and self.weight.dtype == self.out_dtype == torch.float32
+        ):
+            packed = self._ml5_packed_weight if x.dtype == torch.bfloat16 else None
+            if (
+                packed is not None
+                and not self._ml5_pack_captured
+                and torch.cuda.is_current_stream_capturing()
             ):
-                x = x.to(self.weight.dtype)
-        if (current_platform.is_rocm() and self.is_unquantized and self.bias is None
-                and self.weight.shape == (512, 3072) and x.ndim == 2
-                and x.dtype in (torch.float32, torch.bfloat16)
-                and self.weight.dtype == self.out_dtype == torch.float32):
-            return self._return(torch.ops.vllm.ml5_router_mm(x, self.weight))
+                self._ml5_pack_captured = True
+            return self._return(torch.ops.vllm.ml5_router_mm(x, self.weight, packed))
         base_output = super().forward(x)
         output_bias: Parameter | None = None
         if isinstance(base_output, tuple):
