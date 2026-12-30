@@ -2,11 +2,29 @@
 
 This fork targets low latency for one interactive user without giving up
 long-prompt throughput or four concurrent 262,144-token sequences. The reference
-is R27 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
+is R28 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
 Nano's original checkpoint, including the MXFP4 routed experts and built-in
 multi-token predictor (MTP). Only the drafter's copy of the output projection
 is quantized at load time. No converted weights or separate draft model are
 needed. This is not a Flash configuration.
+
+## Progress since R24
+
+R24 reduced sparse attention spills. R25 shortened expert and router work,
+R26 reduced the cost of drafting, and R27 improved routing and prefill overlap.
+R28 targets two separate delays: generating the next tokens on four active
+streams and starting a reply when most of the prompt is already cached.
+
+| Comparison | Four active streams, ~10K each (tok/s) | Prompt reuse |
+| --- | ---: | --- |
+| R24 → R25 | 406.9 → 403.8 | New prompts, no RAM cache |
+| R25 → R26 | 406.1 → 418.1 | New prompts, RAM cache enabled |
+| R26 → R27 | 418.8 → 432.5 | New prompts, RAM cache enabled |
+| R27 → R28 | 432.4 → 462.8 | Replayed prompts, 96.6% reused |
+
+Each row is a separate matched comparison. Prompts, cache state and draft
+acceptance differ across rows. Do not compound the percentages or treat the
+endpoints as a direct R24 versus R28 benchmark.
 
 ## Reproduce the environment
 
@@ -16,18 +34,18 @@ cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
 monitor memory and junction temperatures, especially for long prefills.
 
 The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
-with the R27 Python package and rebuilt `_rocm_C` extension overlaid. A
-Python-only update to that wheel lacks both new HIP operations. Build the wheel
-directly from R27 to reproduce the setup without an overlay. The commands pin
-the main dependencies, not every transitive package. The reference used
+with the R28 Python package and R27 `_rocm_C` extension overlaid. R28 adds no
+native operations, but the original wheel lacks both R27 HIP operations. Build
+the wheel directly from R28 to reproduce the setup without an overlay. The
+commands pin the main dependencies, not every transitive package. The reference used
 `uv` 0.13.17, the ROCm 10.0 HIP compiler and RCCL 2.30.4. Install the matching
 driver and development tools first.
 
 ```bash
 set -euo pipefail
 git clone --branch feature/nemochonk-rdna3-r4 \
-  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r27
-cd nemo-r27
+  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r28
+cd nemo-r28
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
 export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
 export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
@@ -75,7 +93,7 @@ export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r27-gfx1100"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r28-gfx1100"
 export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
 export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
 vllm serve "$MODEL" \
@@ -170,8 +188,74 @@ as much as the fast path.
 | `cd9ac46` (R23) | Gather eligible three-row partials, then sum locally in calibrated RCCL order | Reduce small-collective latency; retain the original reduction if calibration fails. |
 | `1ea52a2` (R24) | Change sparse FP8 decode workgroup geometry | Reduce register spills without changing split boundaries or merge order. |
 | `970a8a1` (R25) | Fuse expert activation with pair compaction, move router conversion into the kernel and remove redundant output copies | Shorten decode rounds without changing MTP, mixed-batch GDP handling or weights. |
-| R26 | Quantize only the draft head to INT4 and gather small BF16 draft shards before widening | Reduce draft weight reads and inter-GPU traffic without changing target verification. |
-| R27 | Pack exact router weight bits for ordered FP32 decode and select the mixer stream at startup | Cut router memory traffic and avoid serializing prefill work on one HIP queue. |
+| `4583a7f` (R26) | Quantize only the draft head to INT4 and gather small BF16 draft shards before widening | Reduce draft weight reads and inter-GPU traffic without changing target verification. |
+| `b0dcfcf` (R27) | Pack exact router weight bits for ordered FP32 decode and select the mixer stream at startup | Cut router memory traffic and avoid serializing prefill work on one HIP queue. |
+| R28 | Reuse parser literals, change GDP graph capture order, extend sparse attention tuning and verify vocabulary shards locally | Start replies sooner and reduce exposed communication during decode. |
+
+## R28: cached replies and concurrent decode
+
+The [streaming parser](vllm/parser/engine/streaming_parser_engine.py) used to
+compile the same literal patterns six times per request in this setup. It now
+caches up to four ordered sets of compiled drop literals. Token IDs, configured
+rules and stream state stay separate. This accounts for most of the improvement
+in time to first visible token, not the increase in decode throughput.
+
+For 12-row GDP decode, the graph captures the mixer projection before the
+expert work on the other stream. The dependency edges stay the same. On the
+tested HIP runtime this kept the mixer's RCCL reduction from queuing behind
+the experts' second projection. The sparse attention path also uses the R24
+workgroup layout for 2, 6 and 9 rows. Neither change needs extra hardware queues.
+
+The [verifier](vllm/v1/worker/gpu/spec_decode/vocab_verifier.py) keeps each
+rank's 65,536 FP32 target logits per row local. Three RCCL gathers exchange
+block maxima, verification statistics and resampling candidates instead of
+replicating all 262,144 logits. Grammar masks are sliced by rank, but the
+`min_p` cutoff, normalization, random draws and token IDs remain global.
+This is not `--enable-batch-sharded-sampling`; leave that option off.
+
+With the launch settings above, the verifier handles pure decode with one or
+four requests and two proposals each. Use **explicit seeds**, positive
+`temperature`, unrestricted `top_k` and `top_p=1`. Temperatures and `min_p`
+may differ by request. If any row is ineligible, the entire batch uses stock
+sampling. Examples include unseeded or greedy requests, logprobs, penalties,
+logit bias and bad words. These requests still benefit from parser reuse.
+
+### Warmed R27 versus R28
+
+Prime the model, graphs and prompt cache on each build. Repeat the same prompts
+with matched seeds, `temperature=1`, `top_p=1`, `min_p=0.005`, `ignore_eos=true`
+and 1,024 generated tokens per request. Check cached counts per request and
+watch for new kernel compilation even after priming. The earlier uncached
+prefill measurements below answer a different question. Dividing a reused
+prompt's full length by first-token latency does **not** measure prefill speed.
+
+| Workload | Generation tok/s | Round ms | Last stream TTFT ms | Mean completion s | Last completion s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Solo 16K | 154.5 → 157.2 | 12.69 → 12.42 | 596 → 200 | 7.22 → 6.71 | 7.22 → 6.71 |
+| Two × 16K | 244.8 → 248.6 | 15.94 → 15.75 | 1,078 → 393 | 9.21 → 8.50 | 9.30 → 8.60 |
+| Three × 16K | 343.7 → 344.1 | 17.05 → 16.90 | 1,498 → 403 | 10.20 → 9.23 | 10.43 → 9.35 |
+| Four × 10K | 432.4 → 462.8 | 17.91 → 16.73 | 1,858 → 412 | 11.13 → 9.14 | 11.33 → 9.32 |
+| Four × 65K | 425.3 → 455.4 | 18.15 → 16.99 | 1,845 → 437 | 11.24 → 9.34 | 11.44 → 9.50 |
+| Solo 65K | 151.3 → 156.4 | 12.76 → 12.49 | 605 → 223 | 7.37 → 6.76 | 7.37 → 6.76 |
+
+We ran R28 then R27, then reversed the order on fresh starts. Each start
+measured four groups per shape. One 65K four-stream pair is excluded from
+the warmed table: two MoE kernels compiled during R28 admission. Including
+it, the last stream started at 1,862 → 581 ms. Solo generation uses first
+to last visible content. Concurrent rates and round times use only fully
+active intervals. Completion includes stream drain through `DONE`, including
+one 1.33 s tail on R27 and a 477 ms tail on R28.
+
+Four-stream throughput improved 8.1% and 7.5% at 10K and 65K on the first
+comparison, then 6.0% and 6.7% on the repeat. At 10K both builds averaged
+1.936 tokens per request per round. Shorter rounds drove the gain. No
+preemptions or active stalls were observed in these comparisons. This does
+not rule out intermittent pauses: a separate control run stalled for 15 s.
+
+With staggered arrivals and reused prompts, the ongoing reply, long reader
+and late request averaged 577 → 196, 842 → 235 and 762 → 220 ms to first
+token. The late request finished in 1.75 → 1.23 s. Its mean longest visible
+gap rose from 22 to 24 ms. These are eight trials, not latency guarantees.
 
 ## R27 router and stream placement
 
@@ -267,7 +351,7 @@ four cold 261K prompts the first and last streams started at 25.66 and
 94.31 s on uncapped pre-R26 versus 32.19 and 97.60 s on capped final R26.
 This was one run each on different builds, not a scheduler-only comparison.
 
-## Measure the same workload
+## Historical R24 versus R25 methodology
 
 The R25 comparison used warm servers in R24, R25, R25, R24 order. Warm up
 both solo and concurrent shapes. Use distinct uncached prompts, streaming,
@@ -326,6 +410,26 @@ between the tables.
 
 ## Correctness checks and limits
 
+R28 matched R27 on target scores at 3,386 positions, tools, vision and prefix
+reuse. Both hit 32/32 greedy and 32/32 sampled lookups. A separate instrumented
+run compared the new verifier with stock sampling on the same live inputs.
+All 2,639,265,792 raw and as many processed FP32 logits matched bit for bit,
+as did the counts and 6,516 valid sampled IDs. The check included grammar masks,
+mixed temperatures and returning to the optimized path after stock fallback.
+This does not imply identical generated text across independent server runs.
+
+A separate graph check compared the overlapped GDP projection, local expert
+outputs and both RCCL reductions with serialized computations on the same
+inputs. Across 510 four-stream replays at 10K and 65K, all 4,512,153,600 BF16
+values matched bit for bit. The check did not repeat the stateful GDP update
+or include diagnostic work in performance measurements.
+
+R28 recalled all 24 codes across eight rotating sessions and reused 99.85% of
+prompt tokens on revisits. Four near-full prompts reused 1,041,408 of
+1,042,842 tokens. The replay generated 4,096 tokens at 444.0 aggregate active
+tok/s without preemption. All four streams had started by 700 ms and the
+last reply finished at 9.96 s.
+
 R27 matched R26's target scores across 3,386 positions, tool, vision and
 prefix checks. The native router matched Triton bit for bit for all 29
 checkpoint gates at 1–16 rows. Both full lookup runs on the final build
@@ -358,6 +462,12 @@ equivalence.
 
 ### Regression tests
 
+On R28, 86 focused sampler tests passed and six CUDA-only cases skipped.
+The focused parser run passed 403 tests, including the four literal reuse
+cases. The same 15 Mistral tool-call tests failed on R27 and R28. Broader
+parser replay suites also failed collection on both revisions because of
+missing test builders. The live tool checks do not cover all of those cases.
+
 On R25, 208 of 227 tests passed in the MXFP4 MoE, gate dispatch and Mistral
 model test files, not counting the platform skips below. This replaces an
 earlier count of 159 passes and 68 failures or errors, most of which came from
@@ -377,8 +487,8 @@ all 871 `rocm_fp32_router_gemm` cases are gfx950-only. On R26 the same files
 had 208 passes, 18 failures and 1,099 skips. The eight-GPU case skipped;
 the other three model cases failed on both builds (one Triton compilation
 error and two missing offline snapshots). The other 15 failures matched R25.
-R27 added nine passing gate tests (217 passes, the same 18 failures and
-1,099 skips). Run these files:
+R27 added nine passing gate tests. R27 and R28 both had 217 passes, the
+same 18 failures, 1,099 skips and five deselections. Run these files:
 
 - `tests/kernels/moe/test_ocp_mx_moe.py`
 - `tests/kernels/test_gate_linear_rocm_dispatch.py`
@@ -394,7 +504,7 @@ ROCm `include` and `lib` directories to `CPATH` and `LIBRARY_PATH`.
 In `tests/v1/worker/test_gpu_draft_lm_head.py`, all five new INT4 and shard
 ordering cases passed. Four existing FP8 cases failed on both builds because
 no supported FP8 kernel was available, and four NVFP4 cases skipped. R27
-matched R26 on all 13 cases.
+and R28 matched R26 on all 13 cases.
 
 The `ty` pre-commit hook also fails. It reports 21 diagnostics: 5 warnings and
 16 static type errors, 9 of them from the original release and 7 from the RDNA3

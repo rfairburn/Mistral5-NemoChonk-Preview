@@ -195,6 +195,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
 )
+from vllm.v1.worker.gpu.spec_decode.vocab_verifier import VocabVerifier
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
@@ -369,6 +370,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
+        self.vocab_verifier: VocabVerifier | None = None
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
@@ -595,6 +597,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.structured_outputs_worker = StructuredOutputsWorker(
                 vocab_size=self.vocab_size, mask_stride=self.decode_query_len
             )
+            self.vocab_verifier = VocabVerifier.create(self, draft_logits)
 
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)
@@ -1816,6 +1819,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
+            if self.vocab_verifier is not None and self.vocab_verifier.supports(
+                input_batch, grammar_output
+            ):
+                output = self.vocab_verifier(
+                    sample_hidden_states, input_batch, grammar_output
+                )
+                return output, output.num_sampled, output.num_rejected
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
@@ -2661,6 +2671,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # models; the model objects can outlive this runner.
         # Their compiled modules' bytecode hooks would keep them alive: by the
         # time LLMEngine's finalizer runs, the top-level model may be gone.
+        self.vocab_verifier = None
         speculator = getattr(self, "speculator", None)
         if speculator is not None:
             speculator.shutdown()

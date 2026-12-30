@@ -20,6 +20,7 @@ from vllm.parser.engine.parser_engine_config import (
     Transition,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+from vllm.parser.engine.token_id_scanner import DROP_TERMINAL
 
 
 def _hermes_config() -> ParserEngineConfig:
@@ -1013,3 +1014,59 @@ class TestTerminalAliases:
             EventType.ARG_VALUE_CHUNK,
             EventType.TOOL_CALL_END,
         ]
+
+
+# ── Drop literals shared across engines ───────────────────────────────
+
+
+def _drop_engine(config: ParserEngineConfig, **special_ids: int):
+    vocab = {f"<{name}>": tid for name, tid in special_ids.items()}
+    return StreamingParserEngine(config, make_mock_tokenizer(vocab))
+
+
+def _text(events: list[SemanticEvent]) -> str:
+    return "".join(e.value for e in events if e.type == EventType.TEXT_CHUNK)
+
+
+class TestDropLiteralReuse:
+    def test_same_spellings_reuse_literals_but_not_token_ids(self):
+        first = _drop_engine(_think_config(), bos=204, eos=205)
+        second = _drop_engine(_think_config(), bos=304, eos=305)
+
+        first_defs, second_defs = (
+            [t for t in engine._lexer.terminals if t.name == DROP_TERMINAL]
+            for engine in (first, second)
+        )
+        assert {t.literal for t in first_defs} == {"<bos>", "<eos>"}
+        assert all(a is b for a, b in zip(first_defs, second_defs, strict=True))
+
+        for engine, own_id, other_id in ((first, 204, 304), (second, 304, 204)):
+            assert _text(engine.feed("a<bos>b", [97, own_id, 98])) == "ab"
+            assert _text(engine.feed("a<bos>b", [97, other_id, 98])) == "a<bos>b"
+
+    def test_changed_spelling_with_same_token_id(self):
+        first = _drop_engine(_think_config(), bos=204)
+        second = _drop_engine(_think_config(), s=204)
+        assert _text(first.parse_complete("<bos><s>")) == "<s>"
+        assert _text(second.parse_complete("<bos><s>")) == "<bos>"
+
+    def test_config_rules_apply_per_engine(self):
+        think = _think_config()
+        preserve = replace(think, preserve_tokens=frozenset({"<bos>"}))
+        text = "<bos>a<eos><think>b</think>"
+        # `think` and `_hermes_config()` drop the same spellings.
+        for config, expected in (
+            (think, "a"),
+            (preserve, "<bos>a"),
+            (_hermes_config(), "a<think>b</think>"),
+            (think, "a"),
+        ):
+            engine = _drop_engine(config, bos=204, eos=205)
+            assert _text(engine.parse_complete(text)) == expected
+
+    def test_interleaved_streams_buffer_independently(self):
+        first = _drop_engine(_think_config(), bos=204)
+        second = _drop_engine(_think_config(), bos=204)
+        assert first.feed("<bo", []) == second.feed("<bo", []) == []
+        assert _text(first.feed("s>y", [])) == "y"
+        assert _text(second.feed("x", [])) == "<box"

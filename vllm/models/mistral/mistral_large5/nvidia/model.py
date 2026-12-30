@@ -420,16 +420,24 @@ class _MixerOverlap:
 def _route_fork(
     shortcut: torch.Tensor, mixer_input: torch.Tensor, name: LayerNameType
 ) -> None:
+    _fork_experts(shortcut, name)
+
+
+def _fork_experts(
+    shortcut: torch.Tensor,
+    name: LayerNameType,
+    qkv: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | None:
     ctx = get_forward_context()
     entry = ctx.no_compile_layers[_resolve_layer_name(name)]
     assert isinstance(entry, _MixerOverlap)
     entry.drain()
     rows = shortcut.size(0)
     if not 0 < rows <= 16 or not isinstance(ctx.attn_metadata, dict):
-        return
+        return None
     metadata = ctx.attn_metadata.get(entry.route_key)
     if getattr(metadata, "num_prefills", None) != 0:
-        return
+        return None
     if not entry.gdp:
         decode = getattr(metadata, "decode", None)
         if (
@@ -437,7 +445,7 @@ def _route_fork(
             or decode.requires_padding
             or getattr(metadata, "num_decode_tokens", None) != rows
         ):
-            return
+            return None
     comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
     capture = torch.cuda.is_current_stream_capturing()
     if not (
@@ -447,10 +455,15 @@ def _route_fork(
         and _pynccl_only()
         and (not capture or (rows in entry.warm_rows and _captures_whole_forward()))
     ):
-        return
+        return None
     main = torch.cuda.current_stream()
     src = shortcut.clone()
     entry.stream.wait_stream(main)
+    projection = None
+    if capture and rows == 12 and entry.gdp and qkv is not None:
+        # Capture the mixer branch first so HIP schedules its RCCL reduction
+        # on the mixer queue rather than behind the experts' W2.
+        projection = torch.ops.vllm.rocm_unquantized_gemm(*qkv, None)
     entry.pending = _PendingMixer(ref(ctx), main, src, src, "experts")
     try:
         with torch.cuda.stream(entry.stream):
@@ -465,6 +478,7 @@ def _route_fork(
     except BaseException:
         entry.join()
         raise
+    return projection
 
 
 def _route_fork_fake(
@@ -785,7 +799,10 @@ def _project_gdp(
         outputs = read_gdp(streams, mixer, routed, shared, weights, ())
     updated, normed, shortcut, projection = outputs
     if _resolve_layer_name(next_route):
-        _route_fork(shortcut, normed, next_route)
+        if projection is None:
+            projection = _fork_experts(shortcut, next_route, (normed, weights[6]))
+        else:
+            _fork_experts(shortcut, next_route)
     if projection is None:
         projection = torch.ops.vllm.rocm_unquantized_gemm(normed, weights[6], None)
     return updated, normed, shortcut, projection

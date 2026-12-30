@@ -13,6 +13,7 @@ from vllm.platforms import current_platform
 from vllm.v1.watermarking import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import watermarked_rejection_sample
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -1889,6 +1890,67 @@ def test_narrow_draft_logits_match_padding_across_vocab_blocks(
     assert torch.equal(
         sampled[:, :rejected_step], draft_ids[:rejected_step].expand(num_trials, -1)
     )
+
+
+def test_vocab_shard_min_p_matches_global_mask_and_selected_logits():
+    """A draft at a shard boundary must use the global, not local, cutoff."""
+    from vllm.v1.worker.gpu.spec_decode.vocab_shard import (
+        RESAMPLE_BLOCK_SIZE,
+        VOCAB_BLOCK_SIZE,
+        _local_max_kernel,
+        _local_min_p_kernel,
+    )
+
+    width = 65536
+    rows = 12
+    full = torch.zeros(rows, 4 * width, device=DEVICE)
+    full[:, ::width] = 1
+    full[:, -1] = 2
+    full[3:6, :width] = -torch.inf
+    # Cover both endpoints of each shard, plus an absent draft (-1).
+    drawn = torch.tensor(
+        [0, 0, 65535, 0, 65536, 131071, 0, 131072, 196607, 0, 196608, -1],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    idx = torch.arange(4, dtype=torch.int32, device=DEVICE).flip(0).repeat_interleave(3)
+    floors = torch.tensor([0.0, 1.0, 0.005, 0.5], device=DEVICE)
+    expected = full.clone()
+    apply_min_p(expected, idx, floors)
+
+    # Materialize the same block order as the TP gather on one device.
+    blocks = width // RESAMPLE_BLOCK_SIZE
+    peaks = full.new_empty(rows, 4 * blocks)
+    selected = full.new_full((rows, full.size(1) // VOCAB_BLOCK_SIZE), torch.nan)
+    shards = full.chunk(4, dim=1)
+    for shard, part in zip(shards, peaks.chunk(4, dim=1), strict=True):
+        _local_max_kernel[(rows, blocks)](
+            part, part.stride(0), shard, shard.stride(0), BLOCK_SIZE=RESAMPLE_BLOCK_SIZE
+        )
+    for rank, shard in enumerate(shards):
+        _local_min_p_kernel[(rows, blocks)](
+            shard,
+            shard.stride(0),
+            selected.chunk(4, dim=1)[rank],
+            selected.stride(0),
+            peaks,
+            peaks.stride(0),
+            drawn,
+            idx,
+            floors,
+            rows,
+            BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
+            BLOCK_OFFSET=rank * blocks,
+            NUM_GLOBAL_BLOCKS=4 * blocks,
+            TARGET_BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+        )
+    assert torch.equal(full.view(torch.int32), expected.view(torch.int32))
+    draft_rows = torch.tensor([0, 1, 3, 4, 6, 7, 9], device=DEVICE)
+    tokens = drawn[draft_rows + 1].long()
+    assert torch.equal(
+        selected[draft_rows, tokens // VOCAB_BLOCK_SIZE], expected[draft_rows, tokens]
+    )
+    assert selected[10].isnan().all()
 
 
 def _position_owned_rows(

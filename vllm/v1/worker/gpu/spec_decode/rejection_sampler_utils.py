@@ -155,9 +155,12 @@ def _compute_global_logprobs_and_logsumexp(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    TARGET_BLOCK_SIZE: tl.constexpr = 1,
 ):
+    # Above 1, target_logits only has the logit of one token per block.
+    target_col = token // TARGET_BLOCK_SIZE if TARGET_BLOCK_SIZE > 1 else token
     target_logit = tl.load(
-        target_logits_ptr + logit_idx * target_logits_stride + token,
+        target_logits_ptr + logit_idx * target_logits_stride + target_col,
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
@@ -593,6 +596,7 @@ def _rejection_kernel(
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
     draft_temp_ptr,
+    TARGET_BLOCK_SIZE: tl.constexpr = 1,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -719,6 +723,7 @@ def _rejection_kernel(
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
+                        TARGET_BLOCK_SIZE,
                     )
                 )
                 if FLY_WINDOW_SIZE == 0 or pending_rejection < 0:
@@ -895,6 +900,7 @@ def _resample_kernel(
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     SKIP_MASKED_BLOCKS: tl.constexpr,
     draft_temp_ptr,
+    BLOCK_OFFSET: tl.constexpr = 0,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -918,12 +924,16 @@ def _resample_kernel(
     )
     is_valid_rejected_draft = rejected_draft_token >= 0
 
-    block_idx = tl.program_id(1)
+    # The target logits and outputs are local to a vocab shard starting at
+    # BLOCK_OFFSET. Everything else uses global token ids.
+    local_block_idx = tl.program_id(1)
+    local_block = local_block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    block_idx = local_block_idx + BLOCK_OFFSET
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     target_mask = block < vocab_size
     draft_mask = block < draft_vocab_size
     target_logits = tl.load(
-        target_logits_ptr + resample_token_idx * target_logits_stride + block,
+        target_logits_ptr + resample_token_idx * target_logits_stride + local_block,
         mask=target_mask,
         other=float("-inf"),
     ).to(tl.float32)
@@ -934,11 +944,13 @@ def _resample_kernel(
         tl.store(
             resampled_local_argmax_ptr
             + req_idx * resampled_local_argmax_stride
-            + block_idx,
+            + local_block_idx,
             block_idx * BLOCK_SIZE,
         )
         tl.store(
-            resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
+            resampled_local_max_ptr
+            + req_idx * resampled_local_max_stride
+            + local_block_idx,
             float("-inf"),
         )
         return
@@ -1070,11 +1082,13 @@ def _resample_kernel(
     tl.store(
         resampled_local_argmax_ptr
         + req_idx * resampled_local_argmax_stride
-        + block_idx,
+        + local_block_idx,
         token_id,
     )
     tl.store(
-        resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
+        resampled_local_max_ptr
+        + req_idx * resampled_local_max_stride
+        + local_block_idx,
         value,
     )
 

@@ -931,7 +931,10 @@ def _run_sparse_mqa(
                 default_launch
                 and has_topk_length
                 and index_topk == 2048
-                and (s_q, num_splits) in ((1, 16), (3, 16), (4, 16), (12, 8))
+                and (
+                    (num_splits == 16 and s_q in (1, 2, 3, 4))
+                    or (num_splits == 8 and s_q in (6, 9, 12))
+                )
                 and _capturing_dcp4()
             ):
                 # Spread the value accumulators over more waves to avoid spills.

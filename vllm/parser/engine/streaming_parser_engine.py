@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.incremental_lexer import (
@@ -15,6 +16,7 @@ from vllm.parser.engine.incremental_lexer import (
     LexerShape,
     LexToken,
     TerminalDef,
+    terminals_from_literals,
 )
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
@@ -35,6 +37,12 @@ from vllm.parser.engine.token_id_scanner import (
 class _DropInfo:
     lexer_shape: LexerShape
     extra_token_ids: dict[int, str]
+
+
+@lru_cache(maxsize=4)
+def _drop_terminal_defs(drop_texts: tuple[str, ...]) -> list[TerminalDef]:
+    """Compiled drop literals, shared read-only like `config.terminal_defs`."""
+    return terminals_from_literals({DROP_TERMINAL: drop_texts})
 
 
 def _build_drop_info(
@@ -66,20 +74,8 @@ def _build_drop_info(
     if not drop_texts:
         return None
 
-    import regex as re
-
-    drop_terminal_defs = [
-        TerminalDef(
-            name=DROP_TERMINAL,
-            pattern=re.compile(re.escape(text)),
-            is_literal=True,
-            literal=text,
-        )
-        for text in drop_texts
-    ]
-
-    all_terminal_defs = list(config.terminal_defs) + drop_terminal_defs
-    lexer_shape = LexerShape(all_terminal_defs)
+    drop_terminal_defs = _drop_terminal_defs(tuple(drop_texts))
+    lexer_shape = LexerShape([*config.terminal_defs, *drop_terminal_defs])
 
     return _DropInfo(
         lexer_shape=lexer_shape,
