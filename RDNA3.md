@@ -190,7 +190,7 @@ as much as the fast path.
 | `970a8a1` (R25) | Fuse expert activation with pair compaction, move router conversion into the kernel and remove redundant output copies | Shorten decode rounds without changing MTP, mixed-batch GDP handling or weights. |
 | `4583a7f` (R26) | Quantize only the draft head to INT4 and gather small BF16 draft shards before widening | Reduce draft weight reads and inter-GPU traffic without changing target verification. |
 | `b0dcfcf` (R27) | Pack exact router weight bits for ordered FP32 decode and select the mixer stream at startup | Cut router memory traffic and avoid serializing prefill work on one HIP queue. |
-| R28 | Reuse parser literals, change GDP graph capture order, extend sparse attention tuning and verify vocabulary shards locally | Start replies sooner and reduce exposed communication during decode. |
+| `b02cbb2` (R28) | Reuse parser literals, change GDP graph capture order, extend sparse attention tuning and verify vocabulary shards locally | Start replies sooner and reduce exposed communication during decode. |
 
 ## R28: cached replies and concurrent decode
 
@@ -256,6 +256,58 @@ With staggered arrivals and reused prompts, the ongoing reply, long reader
 and late request averaged 577 → 196, 842 → 235 and 762 → 220 ms to first
 token. The late request finished in 1.75 → 1.23 s. Its mean longest visible
 gap rose from 22 to 24 ms. These are eight trials, not latency guarantees.
+
+### Warmed prefill with new prompts
+
+Solo engine prefill was within 0.4% of R27 at all three lengths. Clients saw
+larger improvements, especially on shorter prompts where parser setup takes a
+larger share of the time to first token. These comparisons use saved R27
+measurements and new R28 measurements, not alternating runs on the same day.
+
+To separate engine work from request handling, use vLLM's computed KV token
+count divided by the time from scheduling to the first engine token. This
+excludes time in the queue and most frontend work. For a single request at a
+time, pool the deltas of `vllm:request_prefill_kv_computed_tokens_sum` and
+`vllm:request_prefill_time_seconds_sum` across the measured requests.
+
+| Solo input | Requests per build | R27 engine tok/s | R28 engine tok/s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 16K | 2 | 11,393 | 11,407 | +0.12% |
+| 65K | 7 | 11,870 | 11,876 | +0.05% |
+| 164K | 1 | 11,762 | 11,806 | +0.37% |
+
+These separate probes used 48 output tokens and no prefix hits. R27's saved
+measurements included queue tracing; R28 used the same prompts without that
+instrumentation. Only probes after priming and the last observed compilation
+in the probe sequence are included. The small differences do not establish
+an engine speedup. For concurrent requests, prefill intervals can overlap;
+summing them would not give the group's elapsed time.
+
+The client rate below is total prompt tokens divided by elapsed time to the
+first visible token on **all** streams, pooled across groups. It includes
+request handling, queuing and parsing. The last column gives the mean of
+that elapsed time. R27 did not record separate engine timings for these
+four-stream groups, so the rate changes are not GPU speedups.
+
+| Input per stream | Groups R27 / R28 | R27 client tok/s | R28 client tok/s | Change | Last stream TTFT s, R27 → R28 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Solo 16K | 6 / 6 | 8,739 | 11,089 | +26.88% | 1.888 → 1.488 |
+| Solo 65K | 3 / 3 | 10,915 | 11,722 | +7.39% | 6.016 → 5.602 |
+| Solo 164K | 3 / 2 | 11,343 | 11,686 | +3.03% | 14.459 → 14.035 |
+| Four × 10K | 6 / 6 | 8,338 | 10,763 | +29.08% | 4.769 → 3.695 |
+| Four × 65K | 3 / 1 | 11,223 | 11,660 | +3.89% | 23.405 → 22.528 |
+| Four × 261K | 1 / 1 | 10,880 | 10,988 | +1.00% | 95.851 → 94.904 |
+
+Both builds used the same prompts and seeds, no prefix hits and 1,024 output
+tokens per stream, except for the saved near-capacity checks (128 each).
+We excluded startup, priming and any first-token window that might include
+kernel compilation. On R28 this excluded two 164K runs and three four-stream 65K
+runs. The remaining four-stream 65K result required priming that shape with
+different prompts. Treat both long four-stream results as single observations.
+
+On R28 the mean time from scheduling to the first engine token per request
+was 2.127 s at four × 10K and 11.054 s at four × 65K. Mean queue time was
+0.719 s and 4.416 s, respectively. No measured group had a preemption.
 
 ## R27 router and stream placement
 
