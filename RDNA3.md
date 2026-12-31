@@ -2,7 +2,7 @@
 
 This fork targets low latency for one interactive user without giving up
 long-prompt throughput or four concurrent 262,144-token sequences. The reference
-is R28 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
+is R29 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
 Nano's original checkpoint, including the MXFP4 routed experts and built-in
 multi-token predictor (MTP). Only the drafter's copy of the output projection
 is quantized at load time. No converted weights or separate draft model are
@@ -12,8 +12,9 @@ needed. This is not a Flash configuration.
 
 R24 reduced sparse attention spills. R25 shortened expert and router work,
 R26 reduced the cost of drafting, and R27 improved routing and prefill overlap.
-R28 targets two separate delays: generating the next tokens on four active
-streams and starting a reply when most of the prompt is already cached.
+R28 improved four-stream decode and reduced the time to start a cached reply.
+R29 shortens decode rounds with fewer clients and skips unused draft work
+when processing long prompts.
 
 | Comparison | Four active streams, ~10K each (tok/s) | Prompt reuse |
 | --- | ---: | --- |
@@ -21,10 +22,11 @@ streams and starting a reply when most of the prompt is already cached.
 | R25 → R26 | 406.1 → 418.1 | New prompts, RAM cache enabled |
 | R26 → R27 | 418.8 → 432.5 | New prompts, RAM cache enabled |
 | R27 → R28 | 432.4 → 462.8 | Replayed prompts, 96.6% reused |
+| R28 → R29 | 460.2 → 465.5 | Replayed prompts, 96.6% reused |
 
 Each row is a separate matched comparison. Prompts, cache state and draft
 acceptance differ across rows. Do not compound the percentages or treat the
-endpoints as a direct R24 versus R28 benchmark.
+endpoints as a direct R24 versus R29 benchmark.
 
 ## Reproduce the environment
 
@@ -34,9 +36,9 @@ cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
 monitor memory and junction temperatures, especially for long prefills.
 
 The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
-with the R28 Python package and R27 `_rocm_C` extension overlaid. R28 adds no
-native operations, but the original wheel lacks both R27 HIP operations. Build
-the wheel directly from R28 to reproduce the setup without an overlay. The
+with the R29 Python package and R27 `_rocm_C` extension overlaid. Neither R28 nor
+R29 adds native operations, but the original wheel lacks both R27 HIP operations.
+Build the wheel directly from R29 to reproduce the setup without an overlay. The
 commands pin the main dependencies, not every transitive package. The reference used
 `uv` 0.13.17, the ROCm 10.0 HIP compiler and RCCL 2.30.4. Install the matching
 driver and development tools first.
@@ -44,8 +46,8 @@ driver and development tools first.
 ```bash
 set -euo pipefail
 git clone --branch feature/nemochonk-rdna3-r4 \
-  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r28
-cd nemo-r28
+  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r29
+cd nemo-r29
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
 export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
 export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
@@ -93,7 +95,7 @@ export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r28-gfx1100"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r29-gfx1100"
 export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
 export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
 vllm serve "$MODEL" \
@@ -191,6 +193,72 @@ as much as the fast path.
 | `4583a7f` (R26) | Quantize only the draft head to INT4 and gather small BF16 draft shards before widening | Reduce draft weight reads and inter-GPU traffic without changing target verification. |
 | `b0dcfcf` (R27) | Pack exact router weight bits for ordered FP32 decode and select the mixer stream at startup | Cut router memory traffic and avoid serializing prefill work on one HIP queue. |
 | `b02cbb2` (R28) | Reuse parser literals, change GDP graph capture order, extend sparse attention tuning and verify vocabulary shards locally | Start replies sooner and reduce exposed communication during decode. |
+| `abab8f1` (R29) | Extend projection-first GDP capture and vocabulary sharding, and update only the two draft caches on intermediate prompt chunks | Shorten decode rounds for one to three clients and avoid computing draft outputs that prefill discards. |
+
+## R29: shorter decode rounds and faster prefill
+
+R29 extends R28's projection-first graph capture from 12 GDP rows to 3, 6 and
+9 rows as well. With two proposals per request, the vocabulary-sharded verifier
+now handles one to four requests. Seeds may be explicit, omitted or mixed:
+the verifier uses the same per-request seeds as the stock sampler. Positive
+`temperature`, unrestricted `top_k` and `top_p=1` are still required. One
+unsupported row sends the entire batch to stock sampling.
+
+For long prompts, the [Nano drafter](vllm/models/mistral/mistral_large5/nvidia/mtp.py)
+can stop after writing the FP8 indexer keys and attention KV cache. On the
+single-layer gfx1100 TP4/DCP4 path with the built-in offloading connector,
+this requires an eager batch of at least 512 tokens, no requested proposals
+and prompt tokens left for **every** request after the chunk. Final chunks,
+mixed decode and graph replay still run the full drafter. The target model,
+RCCL reductions and launch settings are unchanged.
+
+### Warmed R28 versus R29
+
+We ran R29 then R28 and reversed the order on fresh starts. Each start used
+four groups per shape with the same prompts, matched seeds, `temperature=1`,
+`top_p=1`, `min_p=0.005`, `ignore_eos=true` and 1,024 output tokens per stream.
+The cached comparison includes 47 of 48 pairs. A compilation warning during
+one R29 four-stream 65K group excluded that pair. Solo rates use first to
+last visible content; concurrent rates and round times use the interval with
+all streams active. Completion includes the drain through `DONE`.
+
+| Cached workload | Generation tok/s | Round ms | Last stream TTFT ms | Mean completion s | Last completion s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Solo 16K | 160.4 → 164.6 | 12.26 → 11.90 | 189 → 192 | 6.57 → 6.41 | 6.57 → 6.41 |
+| Solo 65K | 157.9 → 164.0 | 12.32 → 11.97 | 212 → 207 | 6.69 → 6.45 | 6.69 → 6.45 |
+| Two × 16K | 249.7 → 256.6 | 15.74 → 15.14 | 373 → 367 | 8.45 → 8.22 | 8.54 → 8.32 |
+| Three × 16K | 349.3 → 364.3 | 16.84 → 16.03 | 364 → 370 | 9.04 → 8.69 | 9.16 → 8.80 |
+| Four × 10K | 460.2 → 465.5 | 16.97 → 16.72 | 405 → 406 | 9.19 → 9.11 | 9.38 → 9.30 |
+| Four × 65K | 450.4 → 454.9 | 17.23 → 16.99 | 410 → 407 | 9.40 → 9.29 | 9.54 → 9.52 |
+
+Rounds shortened in all 47 pairs, but throughput improved in 40. At four
+streams and 65K, yield fell from 1.940 to 1.932 tokens per request per round.
+Last completion was 72 ms slower on the reverse run, despite a 23 ms gain
+across both orders. Cached first-token latency changed little. Across eight
+staggered groups per build, the late request started at 214 → 215 ms and
+finished in 1.23 → 1.17 s.
+
+### Fresh prompts on warmed servers
+
+Each row pools four matched groups per build with zero prefix hits and no
+compilation during prefill. Solo engine rates use computed KV tokens divided
+by time from scheduling to the first engine token. Client rates divide all
+prompt tokens by time until **every** stream has visible output, including
+queue and frontend time. Concurrent engine timers overlap, so we report the
+mean per request rather than adding them to derive a group rate.
+
+| Input per stream | Solo engine tok/s | Client tok/s | Last stream TTFT s | Mean engine prefill s/request |
+| --- | ---: | ---: | ---: | ---: |
+| Solo 16K | 11,452 → 12,021 | 11,124 → 11,656 | 1.483 → 1.415 | 1.441 → 1.373 |
+| Solo 65K | 11,862 → 12,469 | 11,707 → 12,299 | 5.610 → 5.339 | 5.536 → 5.267 |
+| Solo 164K | 11,821 → 12,471 | 11,715 → 12,352 | 14.000 → 13.278 | 13.874 → 13.151 |
+| Four × 10K | — | 10,692 → 10,793 | 3.720 → 3.685 | 2.141 → 2.123 |
+| Four × 65K | — | 11,640 → 11,842 | 22.566 → 22.181 | 11.066 → 10.845 |
+
+Solo engine prefill improved 5.0–5.5%. Four-stream client rates improved
+0.9–1.7%. Neither build showed an active stall or preemption during matched
+cached generation. A separate unseeded R28 run stalled for 21.5 s while the
+host reclaimed memory. That timing does not establish a cause or an R29 fix.
 
 ## R28: cached replies and concurrent decode
 
@@ -213,12 +281,12 @@ replicating all 262,144 logits. Grammar masks are sliced by rank, but the
 `min_p` cutoff, normalization, random draws and token IDs remain global.
 This is not `--enable-batch-sharded-sampling`; leave that option off.
 
-With the launch settings above, the verifier handles pure decode with one or
-four requests and two proposals each. Use **explicit seeds**, positive
-`temperature`, unrestricted `top_k` and `top_p=1`. Temperatures and `min_p`
-may differ by request. If any row is ineligible, the entire batch uses stock
-sampling. Examples include unseeded or greedy requests, logprobs, penalties,
-logit bias and bad words. These requests still benefit from parser reuse.
+In R28 the verifier handled pure decode with one or four requests and two
+proposals each. It required **explicit seeds**, positive `temperature`,
+unrestricted `top_k` and `top_p=1`. Temperatures and `min_p` could differ by
+request. Unseeded requests used stock sampling in R28. Greedy requests,
+logprobs, penalties, logit bias and bad words still trigger whole-batch
+fallback in R29. These requests still benefit from parser reuse.
 
 ### Warmed R27 versus R28
 
@@ -462,6 +530,24 @@ between the tables.
 
 ## Correctness checks and limits
 
+R29 matched R28 on target scores at 3,386 positions, tools, vision and prefix
+reuse. Separate diagnostic runs matched 225,426,432 bytes across both draft
+caches and 6,383,370,240 BF16 values across the GDP graph branches. The live
+verifier matched stock sampling on 5,021,368,320 raw and as many processed
+FP32 logits and 12,643 valid token IDs, including omitted and mixed seeds.
+
+Across two starts per build, sampled retrieval scored 64/64 on both. Greedy
+retrieval scored 64/64 on R28 and 63/64 on R29. Repeating the affected cohort
+with matched cache reuse gave 96/96 versus 95/96. Repeating just the affected
+greedy case gave 10/18 versus 16/18 under four-client load and 7/12 versus
+10/12 solo. The same case also missed on an R27 reference path. These small,
+correlated samples establish neither a regression nor a fix.
+
+R29 recalled 24/24 codes across eight rotating sessions with 99.85% reuse on
+revisits. Near capacity it reused 1,041,408 of 1,042,842 prompt tokens and
+generated 4,096 tokens at 443.6 aggregate active tok/s without preemption.
+The last stream started at 689 ms and the last reply finished at 9.92 s.
+
 R28 matched R27 on target scores at 3,386 positions, tools, vision and prefix
 reuse. Both hit 32/32 greedy and 32/32 sampled lookups. A separate instrumented
 run compared the new verifier with stock sampling on the same live inputs.
@@ -513,6 +599,10 @@ Fresh lookup checks scored 601/720 versus 607/720. This is not proof of
 equivalence.
 
 ### Regression tests
+
+On R29, 202 focused sampler and draft worker tests passed and six CUDA-only
+cases skipped. The broader model, kernel and draft-head runs matched R28's
+pass, failure and skip counts, including the same failing cases.
 
 On R28, 86 focused sampler tests passed and six CUDA-only cases skipped.
 The focused parser run passed 403 tests, including the four literal reuse
