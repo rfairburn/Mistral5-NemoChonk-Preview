@@ -39,6 +39,23 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm.v1.worker.utils import AttentionGroup
 
 
+@pytest.mark.parametrize(
+    ("remaining", "expected"),
+    [(257, True), (256, False), (0, False)],
+    ids=["intermediate", "last-prompt-chunk", "mixed-decode"],
+)
+def test_intermediate_prefill_requires_unfinished_prompts(remaining, expected):
+    buffers = InputBuffers(2, 512, torch.device("cpu"))
+    batch = InputBatch.make_dummy(2, 512, buffers, is_padding=False)
+    batch.prefill_len_np[:] = [1024, 512 + remaining]
+    batch.num_computed_prefill_tokens_np[:] = [0, 512]
+    batch.is_prefilling_np[:] = [True, remaining > 0]
+    batch.has_prefill = True
+    if not remaining:
+        batch.num_scheduled_tokens[:] = [511, 1]
+    assert spec_module.is_intermediate_prefill(batch) is expected
+
+
 class _TestSpeculator(TargetDependentARSpeculator):
     # Set by each test to the draft model `load_draft_model` should hand back.
     test_draft_model: torch.nn.Module

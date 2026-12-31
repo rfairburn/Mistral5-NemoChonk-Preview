@@ -138,7 +138,7 @@ class VocabVerifier:
         # Only replicated host metadata may select the collective sequence.
         n = batch.num_reqs
         if (
-            n not in (1, 4)
+            n not in (1, 2, 3, 4)
             or batch.has_prefill
             or not batch.decode_graph_eligible
             or batch.num_draft_tokens != 2 * n
@@ -164,7 +164,6 @@ class VocabVerifier:
         budget = sampler.thinking_budget_state
         return not (
             sampler.get_logprobs_dims(idx) is not None
-            or not np.all(states.seeds_set[idx])
             or not np.all(states.temperature.np[idx] > 0)
             or np.any(states.top_k.np[idx] != _VOCAB)
             or np.any(states.top_p.np[idx] != 1)

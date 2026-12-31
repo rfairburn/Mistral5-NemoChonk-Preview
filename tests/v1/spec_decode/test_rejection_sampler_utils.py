@@ -1892,7 +1892,8 @@ def test_narrow_draft_logits_match_padding_across_vocab_blocks(
     )
 
 
-def test_vocab_shard_min_p_matches_global_mask_and_selected_logits():
+@pytest.mark.parametrize("rows", [3, 6, 9, 12])
+def test_vocab_shard_min_p_matches_global_mask_and_selected_logits(rows):
     """A draft at a shard boundary must use the global, not local, cutoff."""
     from vllm.v1.worker.gpu.spec_decode.vocab_shard import (
         RESAMPLE_BLOCK_SIZE,
@@ -1902,18 +1903,18 @@ def test_vocab_shard_min_p_matches_global_mask_and_selected_logits():
     )
 
     width = 65536
-    rows = 12
     full = torch.zeros(rows, 4 * width, device=DEVICE)
     full[:, ::width] = 1
     full[:, -1] = 2
     full[3:6, :width] = -torch.inf
     # Cover both endpoints of each shard, plus an absent draft (-1).
     drawn = torch.tensor(
-        [0, 0, 65535, 0, 65536, 131071, 0, 131072, 196607, 0, 196608, -1],
+        [0, 0, 65535, 0, 65536, 131071, 0, 131072, 196607, 0, 196608, -1][-rows:],
         dtype=torch.int32,
         device=DEVICE,
     )
-    idx = torch.arange(4, dtype=torch.int32, device=DEVICE).flip(0).repeat_interleave(3)
+    slots = torch.arange(4, dtype=torch.int32, device=DEVICE).flip(0)
+    idx = slots[: rows // 3].repeat_interleave(3)
     floors = torch.tensor([0.0, 1.0, 0.005, 0.5], device=DEVICE)
     expected = full.clone()
     apply_min_p(expected, idx, floors)
@@ -1945,12 +1946,12 @@ def test_vocab_shard_min_p_matches_global_mask_and_selected_logits():
             TARGET_BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         )
     assert torch.equal(full.view(torch.int32), expected.view(torch.int32))
-    draft_rows = torch.tensor([0, 1, 3, 4, 6, 7, 9], device=DEVICE)
+    draft_rows = torch.arange(rows, device=DEVICE).view(-1, 3)[:, :2].flatten()[:-1]
     tokens = drawn[draft_rows + 1].long()
     assert torch.equal(
         selected[draft_rows, tokens // VOCAB_BLOCK_SIZE], expected[draft_rows, tokens]
     )
-    assert selected[10].isnan().all()
+    assert selected[-2].isnan().all()
 
 
 def _position_owned_rows(

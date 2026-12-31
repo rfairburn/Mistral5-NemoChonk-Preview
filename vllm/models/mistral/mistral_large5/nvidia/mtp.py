@@ -13,6 +13,7 @@ from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -43,6 +44,7 @@ from vllm.models.mistral.mistral_large5.nvidia.model import (
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
+    SparseMQAImpl,
 )
 from vllm.platforms import current_platform
 
@@ -164,6 +166,21 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
             )
 
+    def update_kv_cache(self, hidden_states: torch.Tensor) -> None:
+        normed = self.input_layernorm(hidden_states)
+        attn = self.self_attn
+        qkv, _ = attn.qkv_proj(normed)
+        _, key, value = qkv.split([attn.q_size, attn.kv_size, attn.v_size], dim=-1)
+        indexer = attn.indexer
+        assert indexer is not None
+        kw, _ = indexer.wk_weights_proj(normed)
+        indexer.write_fp8_key(kw[:, : indexer.head_dim])
+        unified_kv_cache_update(
+            key.view(-1, attn.num_kv_heads, attn.head_dim),
+            value.view(-1, attn.num_kv_heads, attn.v_head_dim),
+            attn.attn.layer_name,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -283,6 +300,7 @@ class MistralLarge5MTPModel(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        kv_only: bool = False,
     ) -> torch.Tensor:
         del positions
         if inputs_embeds is None:
@@ -293,6 +311,10 @@ class MistralLarge5MTPModel(nn.Module):
             hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
+        if kv_only:
+            # Only the cache writes survive a non-final, single-layer draft chunk.
+            self.layers[str(self.layer_offset)].update_kv_cache(x)
+            return x
         residual: torch.Tensor | None = None
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
@@ -364,6 +386,28 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
 
+        self.supports_kv_only_prefill = False
+        if (
+            current_platform.is_rocm()
+            and draft_hf_config.hidden_size == 3072
+            and len(self.model.layers) == 1
+        ):
+            parallel = vllm_config.parallel_config
+            transfer = vllm_config.kv_transfer_config
+            attn = self.model.layers[str(layer_offset)].self_attn
+            self.supports_kv_only_prefill = (
+                parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+                and not parallel.enable_expert_parallel
+                # Other connectors may require a transfer hook on attention forward.
+                and transfer is not None
+                and transfer.kv_connector == "OffloadingConnector"
+                and not transfer.kv_connector_module_path
+                and attn.indexer is not None
+                and attn.indexer.gather_query
+                and isinstance(attn.attn.impl, SparseMQAImpl)
+                and attn.attn.impl.is_fp8
+            )
+
         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
@@ -400,7 +444,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        kv_only: bool = False,
     ) -> torch.Tensor:
+        if kv_only:
+            assert self.supports_kv_only_prefill
+            return self.model(
+                input_ids, positions, hidden_states, inputs_embeds, kv_only=True
+            )
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

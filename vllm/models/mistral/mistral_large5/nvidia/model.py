@@ -460,7 +460,7 @@ def _fork_experts(
     src = shortcut.clone()
     entry.stream.wait_stream(main)
     projection = None
-    if capture and rows == 12 and entry.gdp and qkv is not None:
+    if capture and rows in (3, 6, 9, 12) and entry.gdp and qkv is not None:
         # Capture the mixer branch first so HIP schedules its RCCL reduction
         # on the mixer queue rather than behind the experts' W2.
         projection = torch.ops.vllm.rocm_unquantized_gemm(*qkv, None)

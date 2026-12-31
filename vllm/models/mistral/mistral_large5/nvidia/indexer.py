@@ -682,6 +682,18 @@ class MistralLarge5Indexer(nn.Module):
                 and self.topk_tokens == 2048
             )
 
+    def write_fp8_key(self, k: torch.Tensor) -> None:
+        assert self.k_norm.weight is not None and self.k_norm.bias is not None
+        torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+            k,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            float(self.k_norm.eps),
+            self.k_cache.kv_cache,
+            _encode_layer_name(self.k_cache.prefix),
+            self.k_amax_floor,
+        )
+
     def forward(
         self, hidden_states: torch.Tensor, query: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -700,16 +712,7 @@ class MistralLarge5Indexer(nn.Module):
                 self.q_amax_floor,
                 self.topk_indices_buffer,
             )
-            assert self.k_norm.weight is not None and self.k_norm.bias is not None
-            torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
-                k,
-                self.k_norm.weight,
-                self.k_norm.bias,
-                float(self.k_norm.eps),
-                self.k_cache.kv_cache,
-                _encode_layer_name(self.k_cache.prefix),
-                self.k_amax_floor,
-            )
+            self.write_fp8_key(k)
             if query is not None and self.gather_query:
                 return self.indexer_op.forward_hip_with_query(
                     hidden_states, q_fp8, None, weights, joint_query=query

@@ -20,6 +20,12 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 
+def is_intermediate_prefill(batch: InputBatch) -> bool:
+    """Every request must have prompt tokens left after this chunk."""
+    remaining = batch.prefill_len_np - batch.num_computed_prefill_tokens_np
+    return bool((batch.num_scheduled_tokens < remaining).all())
+
+
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     """Autoregressive (AR) drafting that depends on target model state.
 
@@ -243,6 +249,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
                 mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
+                kv_only=(
+                    num_speculative_tokens == 0
+                    and prefill_batch_desc.cg_mode == CUDAGraphMode.NONE
+                    and not (dummy_run or is_profile or skip_attn_for_dummy_run)
+                    and self.pcp_manager is None
+                    and self.eplb_state is None
+                    and getattr(self.model, "supports_kv_only_prefill", False)
+                    and num_tokens >= 512
+                    and is_intermediate_prefill(input_batch)
+                ),
             )
         self.on_prefill_end(num_reqs)
 
@@ -278,6 +294,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        kv_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -324,6 +341,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 ret_hidden_states = self.prefill_cudagraph_manager.run_pw_graph(
                     self.model, model_inputs
                 )
+            elif kv_only:
+                ret_hidden_states = self.model(**model_inputs, kv_only=True)
             else:
                 # Eager (NONE): call the raw model directly.
                 ret_hidden_states = self.model(**model_inputs)
@@ -346,6 +365,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
+        kv_only: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -362,6 +382,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            kv_only=kv_only,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
