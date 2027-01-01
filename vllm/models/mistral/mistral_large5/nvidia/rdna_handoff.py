@@ -16,6 +16,7 @@ logger = init_logger(__name__)
 
 _MIXED_ROWS = (8067, 8070, 8073)
 _GDP_ROWS = (8064, *_MIXED_ROWS)
+_DECODE_ROWS = (3, 6, 9, 12)
 # Distinguish all four-input BF16 addition trees at every position.
 _PROBES = (
     (238, 172, 103, -99),
@@ -130,61 +131,83 @@ def _project_stripe(normed, projection, qkv, j, stride):
 
 
 @triton.jit
-def _solo_sum(parts, result):
+def _decode_sum(parts, result, SIZE: tl.constexpr, CUT: tl.constexpr):
     pid = tl.program_id(0)
     i = pid * 256 + tl.arange(0, 256)
-    # One RCCL ring loop: four chunks of 2304 BF16 elements.
-    first = pid // 9 + 1
-    y = tl.load(parts + (first & 3) * 9216 + i)
+    # Each RCCL channel runs one ring loop of four equal chunks.
+    first = pid // (CUT // 1024) + 1
+    if CUT < SIZE:
+        second = (pid - CUT // 256) // ((SIZE - CUT) // 1024) + 1
+        first = tl.where(pid < CUT // 256, first, second)
+    y = tl.load(parts + (first & 3) * SIZE + i)
     for j in tl.static_range(1, 4):
-        x = tl.load(parts + ((first + j) & 3) * 9216 + i)
+        x = tl.load(parts + ((first + j) & 3) * SIZE + i)
         y = _add_bf16(x.to(tl.float32), y.to(tl.float32))
     tl.store(result + i, y)
 
 
-class SoloReduction:
-    """Gather and sum three-row TP partials in the calibrated RCCL order."""
+class DecodeReduction:
+    """Gather and sum small decode partials in the calibrated RCCL order."""
 
     def __init__(self) -> None:
+        # Communicator, its handle and the row counts that match on all ranks.
         self.ready = None
+        self.dcp = None
 
     @staticmethod
-    def reduce(comm, src: torch.Tensor, dst: torch.Tensor) -> None:
-        assert src.shape == dst.shape == (3, 3072)
+    def join(parts: torch.Tensor, dst: torch.Tensor) -> None:
+        rows, size = dst.size(0), dst.numel()
+        # RCCL reduces three rows on a single channel.
+        cut = size if rows == 3 else _channel_start(rows)
+        _decode_sum[(size // 256,)](parts, dst, size, cut, num_warps=4)
+
+    @classmethod
+    def reduce(cls, comm, src: torch.Tensor, dst: torch.Tensor) -> None:
+        rows = src.size(0)
+        assert rows in _DECODE_ROWS and src.shape == dst.shape == (rows, 3072)
         assert src.dtype == dst.dtype == torch.bfloat16
         assert src.is_contiguous() and dst.is_contiguous()
-        parts = src.new_empty((4, 3, 3072))
+        parts = src.new_empty((4, rows, 3072))
         comm.all_gather(parts, src)
-        _solo_sum[(36,)](parts, dst, num_warps=4)
+        cls.join(parts, dst)
 
     def calibrate(self, comm, side: torch.cuda.Stream) -> None:
         from .model import _pynccl_only
+        from .rdna_dcp import calibrate
 
         bad = torch.full(
-            (1,),
+            (len(_DECODE_ROWS),),
             int(not _pynccl_only() or comm.rank != get_tp_group().rank_in_group),
             device=comm.device,
             dtype=torch.int32,
         )
-        if comm.all_reduce(bad).item():
+        if comm.all_reduce(bad).any().item():
             return
         main = current_stream()
         for stream in (main, side):
             stream.wait_stream(main)
             with torch.cuda.stream(stream):
-                x = torch.empty((3, 3072), device=comm.device, dtype=torch.bfloat16)
-                dst = torch.empty_like(x)
-                for values in _PROBES:
-                    x.fill_(values[comm.rank])
-                    ref = comm.all_reduce(x)
-                    self.reduce(comm, x, dst)
-                    bad.add_((dst.view(torch.int16) != ref.view(torch.int16)).any())
+                for miss, rows in zip(bad.unbind(), _DECODE_ROWS, strict=True):
+                    x = torch.empty(
+                        (rows, 3072), device=comm.device, dtype=torch.bfloat16
+                    )
+                    dst = torch.empty_like(x)
+                    for values in _PROBES:
+                        x.fill_(values[comm.rank])
+                        ref = comm.all_reduce(x)
+                        self.reduce(comm, x, dst)
+                        miss.add_(
+                            (dst.view(torch.int16) != ref.view(torch.int16)).any()
+                        )
             main.wait_stream(stream)
-        if not comm.all_reduce(bad).item():
-            self.ready = (comm, comm.comm)
+        misses = comm.all_reduce(bad).tolist()
+        matched = tuple(m for m, n in zip(_DECODE_ROWS, misses, strict=True) if not n)
+        self.ready = (comm, comm.comm, matched)
+        self.dcp = calibrate(comm, _DECODE_ROWS, _PROBES)
 
     def supports(self, comm, x: torch.Tensor, width: int = 3072) -> bool:
-        if x.size(0) != 3:
+        rows = x.size(0)
+        if rows not in _DECODE_ROWS:
             return False
         from vllm.config import CUDAGraphMode
         from vllm.forward_context import get_forward_context
@@ -197,8 +220,9 @@ class SoloReduction:
             and self.ready[0] is comm
             and not comm.disabled
             and self.ready[1] is comm.comm
+            and rows in self.ready[2]
             and not comm._stream_comms
-            and x.shape == (3, width)
+            and x.shape == (rows, width)
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
             and _captures_whole_forward()
@@ -213,14 +237,14 @@ class GDPOutput:
     def __init__(self) -> None:
         self.tested = False
         self.ready = None
-        self.solo: SoloReduction | None = None
+        self.decode: DecodeReduction | None = None
         self.weights: dict[str, torch.Tensor | None] = {}
 
     def invalidate(self) -> None:
         self.weights.clear()
         self.ready = None
-        if self.solo is not None:
-            self.solo.ready = None
+        if self.decode is not None:
+            self.decode.ready = self.decode.dcp = None
 
     @staticmethod
     def _partials(x, weight, comm):
@@ -290,17 +314,17 @@ class GDPOutput:
     def project(self, layer, x: torch.Tensor, profile: bool) -> torch.Tensor | None:
         m = x.size(0)
         if (
-            m == 3
-            and self.solo is not None
+            m in _DECODE_ROWS
+            and self.decode is not None
             and self.weights.get(layer.prefix) is not None
         ):
             comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
-            if not self.solo.supports(comm, x, width=384):
+            if not self.decode.supports(comm, x, width=384):
                 return None
             proj = layer.o_proj
             partial = proj.quant_method.apply(proj, x, bias=None)
             result = torch.empty_like(partial)
-            self.solo.reduce(comm, partial, result)
+            self.decode.reduce(comm, partial, result)
             return result
         if m not in _GDP_ROWS and not (profile and m == 8192):
             return None
@@ -391,8 +415,8 @@ class MixedReduction:
             if not comm.all_reduce(bad, stream=side).item():
                 self.ready = (comm, comm.comm, side)
                 self.local = not comm.all_reduce(local_bad, stream=side).item()
-        if self.output.solo is not None:
-            self.output.solo.calibrate(comm, side)
+        if self.output.decode is not None:
+            self.output.decode.calibrate(comm, side)
 
     def check_layer(self, shared, projection: torch.Tensor) -> bool:
         """Check replication and GEMM plans during the profile run only."""

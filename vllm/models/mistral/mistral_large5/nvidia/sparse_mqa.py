@@ -27,7 +27,7 @@ partial outputs (see `SparseMQAImpl._forward_dcp`).
 
 import functools
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 import torch
@@ -85,6 +85,9 @@ from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
+
+if TYPE_CHECKING:
+    from .rdna_handoff import DecodeReduction
 
 logger = init_logger(__name__)
 
@@ -508,6 +511,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.num_kv_heads = 1
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.decode_plan: DecodeReduction | None = None
         if self.dcp_world_size > 1:
             vllm_config = get_current_vllm_config()
             self.cp_kv_cache_interleave_size = (
@@ -739,6 +743,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         # from the kernel; every DCP combine reads +inf as -inf (weight 0).
         # No empty-shard mask (seq_lens/query_start_loc): the +inf LSE already
         # gives those rows weight 0, and the combines default both to None.
+        if self.decode_plan is not None:
+            from .rdna_dcp import try_combine
+
+            combined = try_combine(self.decode_plan, self.dcp_manager, out, lse)
+            if combined is not None:
+                return combined
         return self.dcp_manager.combine(out, lse)  # type: ignore[call-arg]
 
 

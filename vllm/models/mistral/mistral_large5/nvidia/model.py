@@ -106,6 +106,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
+    SparseMQAImpl,
 )
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
     WideRead,
@@ -125,7 +126,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
-    from .rdna_handoff import MixedReduction, SoloReduction
+    from .rdna_handoff import DecodeReduction, MixedReduction
 
 logger = init_logger(__name__)
 
@@ -331,7 +332,7 @@ class _MixerOverlap:
         self.mlp = mlp
         self.stream = stream
         self.mixed: MixedReduction | None = None
-        self.solo: SoloReduction | None = None
+        self.decode: DecodeReduction | None = None
         self.local_shared: bool | None = None
         self.pipeline = False
         self.route_key = ""
@@ -397,11 +398,11 @@ class _MixerOverlap:
                 comm.all_gather(dst, src, stream=self.stream)
             elif (
                 stage == "shared"
-                and self.solo is not None
-                and self.solo.supports(comm, src)
+                and self.decode is not None
+                and self.decode.supports(comm, src)
             ):
                 with torch.cuda.stream(self.stream):
-                    self.solo.reduce(comm, src, dst)
+                    self.decode.reduce(comm, src, dst)
             else:
                 comm.all_reduce(src, dst, stream=self.stream)
         except BaseException:
@@ -512,9 +513,9 @@ def _mixer_routed(
         entry.check_owner("experts")
         pending = entry.pending
         try:
-            if entry.solo is not None and entry.solo.supports(comm, partial):
+            if entry.decode is not None and entry.decode.supports(comm, partial):
                 update = torch.empty_like(partial)
-                entry.solo.reduce(comm, partial, update)
+                entry.decode.reduce(comm, partial, update)
             else:
                 update = tp.all_reduce(partial)
             routed = pending.dst
@@ -1547,14 +1548,14 @@ class MistralLarge5Model(nn.Module):
                 and not s.enable_adaptive_verification
                 and vllm_config.scheduler_config.max_num_seqs == 4
             ):
-                from .rdna_handoff import SoloReduction
+                from .rdna_handoff import DecodeReduction
 
-                mixed.output.solo = SoloReduction()
+                mixed.output.decode = DecodeReduction()
             for spec, layer in zip(self.layer_specs, self.layers, strict=True):
                 if layer.overlap_gather and layer.mixer_overlap_name is not None:
                     entry = context[layer.mixer_overlap_name]
                     assert isinstance(entry, _MixerOverlap)
-                    entry.solo = mixed.output.solo
+                    entry.decode = mixed.output.decode
                 gdp = layer.self_attn
                 if (
                     isinstance(gdp, MistralGDPAttention)
@@ -1564,6 +1565,12 @@ class MistralLarge5Model(nn.Module):
                     and gdp.o_proj.weight.shape == (3072, 384)
                 ):
                     gdp.output_plan = mixed.output
+                elif (
+                    mixed.output.decode is not None
+                    and isinstance(gdp, MistralSparseMQAAttention)
+                    and isinstance(gdp.attn.impl, SparseMQAImpl)
+                ):
+                    gdp.attn.impl.decode_plan = mixed.output.decode
 
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(

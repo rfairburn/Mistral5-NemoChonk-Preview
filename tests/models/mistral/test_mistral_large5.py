@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.utils import multi_gpu_only
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import (
     QUANTIZATION_METHODS,
@@ -38,6 +39,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
 )
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
     drop_trunk_quantization_without_scales,
@@ -881,9 +883,13 @@ def test_ml5_mixed_shared_ring(rows: int, cut: int):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_ml5_solo_ring():
-    """Each quarter of the three-row output ends on a different rank."""
-    from vllm.models.mistral.mistral_large5.nvidia.rdna_handoff import _solo_sum
+@pytest.mark.parametrize(
+    "rows,chunks",
+    [(3, (2304,)), (6, (3072, 1536)), (9, (4096, 2816)), (12, (5120, 4096))],
+)
+def test_ml5_decode_ring(rows: int, chunks: tuple[int, ...]):
+    """Each quarter of each RCCL channel ends on a different rank."""
+    from vllm.models.mistral.mistral_large5.nvidia.rdna_handoff import DecodeReduction
 
     values = torch.tensor(
         [
@@ -895,16 +901,175 @@ def test_ml5_solo_ring():
         dtype=torch.bfloat16,
     )
     values.view(torch.int16)[:, 3] = torch.arange(0x7FC1, 0x7FC5, dtype=torch.int16)
-    parts = values.cuda()[:, None, :].expand(4, 2304, 4).contiguous()
-    result = parts.new_empty((3, 3072))
-    _solo_sum[(36,)](parts, result, num_warps=4)
-    for rank, chunk in enumerate(result.view(4, 576, 4)):
-        a, b, c, d = values.roll(-rank - 1, 0)
+    parts = values.cuda()[:, None, :].expand(4, rows * 768, 4).contiguous()
+    result = parts.new_empty((rows, 3072))
+    DecodeReduction.join(parts, result)
+    expected = []
+    for length in chunks:
+        for rank in range(4):
+            a, b, c, d = values.roll(-rank - 1, 0)
+            chunk = ((a + b) + c) + d
+            chunk[3] = d[3]
+            expected.append(chunk.expand(length // 4, 4))
+    assert torch.equal(
+        result.view(-1, 4).view(torch.int16),
+        torch.cat(expected).cuda().view(torch.int16),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rows", [3, 6, 9, 12])
+def test_ml5_decode_dcp_join(rows: int):
+    """Packed partials match the stock LSE correction summed in ring order."""
+    from vllm.models.mistral.mistral_large5.nvidia.rdna_dcp import join, pack
+    from vllm.v1.attention.ops.dcp import CPTritonContext, correct_attn_out
+
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    outs = torch.randn(4, rows, 16, 256, generator=gen, device="cuda").bfloat16()
+    lses = 4 * torch.randn(4, rows, 16, generator=gen, device="cuda")
+    nan, inf = float("nan"), float("inf")
+    # One column per rank: absent owners, vanishing weights and large offsets.
+    edges = [
+        [inf, inf, inf, inf],
+        [nan, inf, -inf, 1.0],
+        [0.0, inf, inf, 0.0],
+        [0.0, -200.0, 0.0, 0.0],
+        [800.0, 799.0, 0.0, 800.0],
+        [-800.0, -801.0, -799.0, -800.0],
+        [-inf, 2.0, 3.0, nan],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
+    lses[:, 0] = torch.tensor(edges, device="cuda").T.repeat(1, 2)
+    # Outputs of ranks without weight must not reach the sum.
+    outs[~lses.isfinite()] = nan
+    outs[:, 1, :, 0] = -0.0
+    outs[0, 1, :, 1] = inf
+
+    parts = torch.stack([pack(out, lse) for out, lse in zip(outs, lses, strict=True)])
+    layout = [x.view(4, -1).view(torch.int16) for x in (outs, lses)]
+    assert torch.equal(parts.view(torch.int16), torch.cat(layout, 1))
+
+    corrected = torch.stack(
+        [
+            correct_attn_out(out.clone(), lses, rank, CPTritonContext())[0].cpu()
+            for rank, out in enumerate(outs)
+        ]
+    )
+    for rank, heads in enumerate(corrected.split(4, dim=2)):
+        a, b, c, d = heads.roll(-rank - 1, 0)
         expected = ((a + b) + c) + d
-        expected[3] = d[3]
-        assert torch.equal(
-            chunk.view(torch.int16), expected.cuda().expand_as(chunk).view(torch.int16)
+        result = join(parts, rank).cpu()
+        assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+
+
+def _decode_plan_worker(rank: int, init_method: str) -> None:
+    from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import (
+        cleanup_dist_env_and_memory,
+        get_tp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+        set_custom_all_reduce,
+    )
+    from vllm.forward_context import set_forward_context
+    from vllm.models.mistral.mistral_large5.nvidia.rdna_dcp import try_combine
+    from vllm.models.mistral.mistral_large5.nvidia.rdna_handoff import (
+        DecodeReduction,
+        GDPOutput,
+    )
+    from vllm.utils.torch_utils import current_stream
+    from vllm.v1.attention.ops.dcp import MLADCPManager, cp_lse_ag_out_rs
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device(f"cuda:{rank}")
+    config = VllmConfig()
+    config.kernel_config.enable_jit_warmup = False
+    set_custom_all_reduce(False)
+    with set_current_vllm_config(config), torch.inference_mode():
+        init_distributed_environment(4, rank, init_method, rank)
+        initialize_model_parallel(
+            tensor_model_parallel_size=4, decode_context_model_parallel_size=4
         )
+        try:
+            comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+            assert comm is not None
+            side = torch.cuda.Stream()
+            # One incompatible rank keeps every rank on the stock DCP combine.
+            incompatible = DecodeReduction()
+            with pytest.MonkeyPatch.context() as patch:
+                if rank == 1:
+                    patch.setenv("NCCL_TUNER_PLUGIN", "other")
+                incompatible.calibrate(comm, side)
+            assert incompatible.ready is not None and incompatible.dcp is None
+            output = GDPOutput()
+            plan = output.decode = DecodeReduction()
+            plan.calibrate(comm, side)
+            assert plan.ready is not None and plan.dcp is not None
+            assert plan.ready[2] == plan.dcp[2] == (3, 6, 9, 12)
+
+            manager = MLADCPManager(
+                vllm_config=config,
+                device=device,
+                num_heads=4,
+                query_head_dim=256,
+                output_head_dim=256,
+                query_dtype=torch.bfloat16,
+                output_dtype=torch.bfloat16,
+                padded_num_heads=None,
+                is_lse_base_on_e=True,
+                use_pcp=False,
+            )
+            full, piecewise = CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE
+            gen = torch.Generator(device=device).manual_seed(rank)
+            for rows in (3, 6, 9, 12):
+                x = torch.randn(rows, 3072, generator=gen, device=device).bfloat16()
+                out = torch.randn(rows, 16, 256, generator=gen, device=device)
+                out = out.bfloat16()
+                lse = 4 * torch.randn(rows, 16, generator=gen, device=device)
+                lse[rank % rows] = float("inf")
+                total = comm.all_reduce(x)
+                combined = cp_lse_ag_out_rs(out.clone(), lse, manager.group)
+                reduced = torch.empty_like(x)
+                with set_forward_context(None, config, cudagraph_runtime_mode=full):
+                    assert not plan.supports(comm, x)
+                    assert try_combine(plan, manager, out, lse) is None
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=current_stream()):
+                    with set_forward_context(
+                        None, config, cudagraph_runtime_mode=piecewise
+                    ):
+                        assert not plan.supports(comm, x)
+                        assert try_combine(plan, manager, out, lse) is None
+                    with set_forward_context(None, config, cudagraph_runtime_mode=full):
+                        assert not plan.supports(comm, x[:2])
+                        assert try_combine(plan, manager, out[:2], lse[:2]) is None
+                        assert plan.supports(comm, x)
+                        plan.reduce(comm, x, reduced)
+                        joined = try_combine(plan, manager, out, lse)
+                assert joined is not None
+                graph.replay()
+                for a, b in ((reduced, total), (joined, combined)):
+                    assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+                del graph
+
+            output.invalidate()
+            assert plan.ready is None and plan.dcp is None
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+@multi_gpu_only(num_gpus=4)
+def test_ml5_decode_plan(monkeypatch: pytest.MonkeyPatch, tmp_path: Any):
+    """All ranks agree on each path, and FULL captures match the stock results."""
+    from vllm.platforms.rocm import on_gfx1100
+
+    if not on_gfx1100():
+        pytest.skip("requires gfx1100")
+    monkeypatch.setenv("NCCL_TUNER_PLUGIN", "none")
+    torch.multiprocessing.spawn(
+        _decode_plan_worker, args=(f"file://{tmp_path / 'dist_init'}",), nprocs=4
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
