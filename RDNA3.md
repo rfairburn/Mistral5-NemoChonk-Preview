@@ -2,7 +2,7 @@
 
 This fork targets low latency for one interactive user without giving up
 long-prompt throughput or four concurrent 262,144-token sequences. The reference
-is R29 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
+is R30 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
 Nano's original checkpoint, including the MXFP4 routed experts and built-in
 multi-token predictor (MTP). Only the drafter's copy of the output projection
 is quantized at load time. No converted weights or separate draft model are
@@ -13,8 +13,9 @@ needed. This is not a Flash configuration.
 R24 reduced sparse attention spills. R25 shortened expert and router work,
 R26 reduced the cost of drafting, and R27 improved routing and prefill overlap.
 R28 improved four-stream decode and reduced the time to start a cached reply.
-R29 shortens decode rounds with fewer clients and skips unused draft work
-when processing long prompts.
+R29 shortened decode rounds with fewer clients and skipped unused draft work
+on long prompts. R30 reduces communication during decode, with the largest
+throughput gains at two and three active clients.
 
 | Comparison | Four active streams, ~10K each (tok/s) | Prompt reuse |
 | --- | ---: | --- |
@@ -23,10 +24,11 @@ when processing long prompts.
 | R26 → R27 | 418.8 → 432.5 | New prompts, RAM cache enabled |
 | R27 → R28 | 432.4 → 462.8 | Replayed prompts, 96.6% reused |
 | R28 → R29 | 460.2 → 465.5 | Replayed prompts, 96.6% reused |
+| R29 → R30 | 461.2 → 477.3 | Replayed prompts, 96.6% reused |
 
 Each row is a separate matched comparison. Prompts, cache state and draft
 acceptance differ across rows. Do not compound the percentages or treat the
-endpoints as a direct R24 versus R29 benchmark.
+endpoints as a direct R24 versus R30 benchmark.
 
 ## Reproduce the environment
 
@@ -36,9 +38,9 @@ cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
 monitor memory and junction temperatures, especially for long prefills.
 
 The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
-with the R29 Python package and R27 `_rocm_C` extension overlaid. Neither R28 nor
-R29 adds native operations, but the original wheel lacks both R27 HIP operations.
-Build the wheel directly from R29 to reproduce the setup without an overlay. The
+with the R30 Python package and R27 `_rocm_C` extension overlaid. R28 through
+R30 add no native operations, but the original wheel lacks both R27 HIP operations.
+Build the wheel directly from R30 to reproduce the setup without an overlay. The
 commands pin the main dependencies, not every transitive package. The reference used
 `uv` 0.13.17, the ROCm 10.0 HIP compiler and RCCL 2.30.4. Install the matching
 driver and development tools first.
@@ -46,8 +48,8 @@ driver and development tools first.
 ```bash
 set -euo pipefail
 git clone --branch feature/nemochonk-rdna3-r4 \
-  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r29
-cd nemo-r29
+  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r30
+cd nemo-r30
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
 export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
 export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
@@ -95,7 +97,7 @@ export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r29-gfx1100"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r30-gfx1100"
 export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
 export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
 vllm serve "$MODEL" \
@@ -194,6 +196,62 @@ as much as the fast path.
 | `b0dcfcf` (R27) | Pack exact router weight bits for ordered FP32 decode and select the mixer stream at startup | Cut router memory traffic and avoid serializing prefill work on one HIP queue. |
 | `b02cbb2` (R28) | Reuse parser literals, change GDP graph capture order, extend sparse attention tuning and verify vocabulary shards locally | Start replies sooner and reduce exposed communication during decode. |
 | `abab8f1` (R29) | Extend projection-first GDP capture and vocabulary sharding, and update only the two draft caches on intermediate prompt chunks | Shorten decode rounds for one to three clients and avoid computing draft outputs that prefill discards. |
+| `17af690` (R30) | Extend calibrated TP reductions and combine sparse attention partials with one RCCL gather | Reduce communication latency during one- to four-client decode while preserving BF16 reduction order. |
+
+## R30: faster decode, especially with two or three clients
+
+For full target decode graphs, R30 extends the three-row TP gather and local
+sum to 6, 9 and 12 rows. Sparse attention gathers BF16 partial outputs and
+FP32 log-sum-exp values together. Each rank corrects only its four heads and
+sums them in RCCL ring order. Startup checks each width against the stock
+collectives across all ranks. Unmatched widths and unsupported paths keep the
+stock operations. Launch settings, sampling, prefill and the draft head are
+unchanged.
+
+### Warmed R29 versus R30
+
+We ran R29 then R30, then reversed the order on fresh starts. All 48 cached
+pairs passed the compilation audit. Each used matched prompts, seeds and
+cache counts, `temperature=1`, `top_p=1`, `min_p=0.005`, `ignore_eos=true`
+and 1,024 output tokens per stream. Prefix reuse was 99.23% overall. Solo
+rates use first to last visible content; concurrent rates and rounds use the
+fully active interval. Last completion includes the drain through `DONE`.
+
+| Cached workload | Generation tok/s | Change | Round ms | Last stream TTFT ms | Last completion s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Solo 16K | 162.9 → 168.0 | +3.1% | 12.03 → 11.66 | 186 → 187 | 6.47 → 6.28 |
+| Solo 65K | 163.5 → 165.5 | +1.2% | 12.09 → 11.75 | 212 → 215 | 6.47 → 6.40 |
+| Two × 16K | 256.3 → 273.3 | +6.6% | 15.13 → 14.25 | 368 → 371 | 8.30 → 7.82 |
+| Three × 16K | 361.3 → 381.5 | +5.6% | 16.06 → 15.32 | 371 → 373 | 8.88 → 8.43 |
+| Four × 10K | 461.2 → 477.3 | +3.5% | 16.75 → 16.33 | 400 → 399 | 9.33 → 9.03 |
+| Four × 65K | 453.3 → 461.9 | +1.9% | 17.04 → 16.61 | 401 → 403 | 9.49 → 9.31 |
+
+Rounds shortened in 48/48 pairs, throughput improved in 43 and last completion
+improved in 44. At solo 65K, yield fell from 1.960 to 1.923 tokens per round.
+Neither build showed a fully active engine stall or preemption, but visible
+output gaps over 500 ms affected 3 → 6 of 120 requests, worst 1.90 → 2.49 s.
+
+Fresh prefill was nearly flat across 20 warmed pairs with zero cache hits.
+Solo engine rates at 16K, 65K and 164K were 12,066 → 11,992, 12,505 → 12,483
+and 12,472 → 12,467 tok/s. Four-stream client rates at 10K and 65K were
+10,864 → 10,858 and 11,838 → 11,846 tok/s.
+
+### Tool waits and staggered arrivals
+
+Four simulated agents each ran three turns with staggered starts and tool
+waits of 0.32, 1.7, 3.6 and 5.3 s. Each request averaged 111,561 input tokens,
+5,961 fresh. Two or three streams were generating for 61% of R29 wall time.
+All eight matched cycles finished faster: 42.32 → 41.24 s on average, or
+290.4 → 298.0 tok/s including waits. Mean request time fell 11.11 → 10.74 s,
+but mean TTFT rose 939 → 964 ms. Gaps over 500 ms affected 69 → 67 of 96
+requests; the worst grew from 601 to 724 ms.
+
+Across eight separate staggered groups, the late request started at 231 →
+207 ms and finished in 1.20 → 1.13 s. Two R29 runs had multi-second gaps on
+the leading stream alongside host reclaim and GPU eviction counter increases.
+Including them, lead completion averaged 8.41 → 7.07 s. In the six pairs
+without eviction counter movement it was 7.39 → 7.07 s. These observations
+do not establish a cause or a fix for the stalls.
 
 ## R29: shorter decode rounds and faster prefill
 
@@ -530,6 +588,21 @@ between the tables.
 
 ## Correctness checks and limits
 
+R30 matched the stock captured operations bit for bit on 9,944,285,184 TP
+and 389,971,968 sparse attention BF16 outputs across four GPUs. Each width
+covered 68 TP and eight attention sites per rank. This checks those operations
+and inputs, not end-to-end determinism. Five uncached passes on the historical
+24,570-position Python corpus matched R29's per-file mean negative log likelihood
+and top-1 counts exactly (perplexity 1.854974, top-1 84.4404%). The separate
+3,386-position checks, tools and vision also matched R29.
+
+Both builds answered all 64 sampled retrievals correctly. Greedy retrieval was
+63/64 on R29 and 64/64 on R30. The miss returned the next record's key; these
+runs do not establish an accuracy improvement. R30 recalled 24/24 codes across
+eight rotating sessions with 99.85% reuse on return. Four concurrent near-limit
+requests reused 1,041,408 of 1,042,842 tokens, generated 4,096 tokens without
+preemption and sustained 454.0 tok/s fully active (676 ms last TTFT).
+
 R29 matched R28 on target scores at 3,386 positions, tools, vision and prefix
 reuse. Separate diagnostic runs matched 225,426,432 bytes across both draft
 caches and 6,383,370,240 BF16 values across the GDP graph branches. The live
@@ -599,6 +672,12 @@ Fresh lookup checks scored 601/720 versus 607/720. This is not proof of
 equivalence.
 
 ### Regression tests
+
+On R30, all 13 focused GPU checks passed, including four-rank calibration,
+fallback and graph replay. The sampler and draft worker suite passed 202 tests
+with six CUDA-only skips. Broader model and kernel tests passed 225 cases,
+including eight additional ML5 cases, with the same 18 failures as R29. The
+separate draft-head suite retained five passes, four failures and four skips.
 
 On R29, 202 focused sampler and draft worker tests passed and six CUDA-only
 cases skipped. The broader model, kernel and draft-head runs matched R28's
