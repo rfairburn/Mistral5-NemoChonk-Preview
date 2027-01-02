@@ -1,12 +1,11 @@
 # NemoChonk Nano on four RX 7900 XTX GPUs
 
 This fork targets low latency for one interactive user without giving up
-long-prompt throughput or four concurrent 262,144-token sequences. The reference
-is R30 on `feature/nemochonk-rdna3-r4`, not a stock vLLM release. It uses
-Nano's original checkpoint, including the MXFP4 routed experts and built-in
-multi-token predictor (MTP). Only the drafter's copy of the output projection
-is quantized at load time. No converted weights or separate draft model are
-needed. This is not a Flash configuration.
+long-prompt throughput or four concurrent 262,144-token sequences. R31 on
+`feature/nemochonk-rdna3-r4` supports both Nano's built-in multi-token
+predictor (MTP) and Red Hat's separate BF16 DFlash2 model. The target is
+the original Nano checkpoint with MXFP4 routed experts in both cases.
+This is not a stock vLLM release or a Flash configuration.
 
 ## Progress since R24
 
@@ -38,9 +37,9 @@ cards. Rank order and peer bandwidth matter on PCIe. Start with idle cards and
 monitor memory and junction temperatures, especially for long prefills.
 
 The measured server used a ROCm wheel built from `6a8840df20a9417bd0591cbf0ad2cbbef284ea4d`
-with the R30 Python package and R27 `_rocm_C` extension overlaid. R28 through
-R30 add no native operations, but the original wheel lacks both R27 HIP operations.
-Build the wheel directly from R30 to reproduce the setup without an overlay. The
+with the R31 Python package and R27 `_rocm_C` extension overlaid. R28 through
+R31 add no native operations, but the original wheel lacks both R27 HIP operations.
+Build the wheel directly from R31 to reproduce the setup without an overlay. The
 commands pin the main dependencies, not every transitive package. The reference used
 `uv` 0.13.17, the ROCm 10.0 HIP compiler and RCCL 2.30.4. Install the matching
 driver and development tools first.
@@ -48,8 +47,8 @@ driver and development tools first.
 ```bash
 set -euo pipefail
 git clone --branch feature/nemochonk-rdna3-r4 \
-  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r30
-cd nemo-r30
+  https://github.com/rfairburn/Mistral5-NemoChonk-Preview.git nemo-r31
+cd nemo-r31
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm/core-10.0}
 export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH" PATH="$ROCM_PATH/bin:$PATH"
 export PYTORCH_ROCM_ARCH=gfx1100 VLLM_TARGET_DEVICE=rocm CMAKE_BUILD_TYPE=Release
@@ -82,6 +81,8 @@ Use a separate modern client environment when comparing builds.
 
 ## Launch locally
 
+### Native MTP (R30 baseline settings on R31)
+
 In the same shell, download the [Nano snapshot](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2)
 with the Hugging Face CLI, or set `MODEL` to that complete local snapshot.
 Run the server directly; a model manager is not required. `0,1,3,2` is the
@@ -97,7 +98,7 @@ export HSA_TOOLS_DISABLE_REGISTER=1
 export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 HF_HUB_OFFLINE=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256 VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL=1
 export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r30-gfx1100"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/nemo-r31-mtp-gfx1100"
 export VLLM_CACHE_ROOT="$cache/vllm" TRITON_CACHE_DIR="$cache/triton"
 export TORCHINDUCTOR_CACHE_DIR="$cache/inductor"
 vllm serve "$MODEL" \
@@ -171,6 +172,42 @@ From another shell, check `curl -fsS http://127.0.0.1:8000/health` and
 `curl -fsS http://127.0.0.1:8000/v1/models`, then use the
 [example requests](README.md#query-the-server) with the served name above.
 
+### R31 DFlash2 trial
+
+Use the same target, tokenizer and load format. Before setting offline mode,
+download the [Red Hat drafter](https://huggingface.co/RedHatAI/NemoChonk-Nano-95B-A7B-Preview-speculator.dflash2)
+and set these variables in the server shell:
+
+```bash
+DRAFT="$HOME/models/nemochonk-dflash2"
+hf download RedHatAI/NemoChonk-Nano-95B-A7B-Preview-speculator.dflash2 \
+  --revision 1c392949825fbed5ca5d949e6b348f065fa1eeb2 \
+  config.json model.safetensors LICENSE.md --local-dir "$DRAFT"
+export VLLM_MISTRAL_SP_RESIDUAL=0
+export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True,pinned_max_round_threshold_mb:8192
+```
+
+Use this allocator setting instead of the MTP export above.
+Change the compiler cache directory to `nemo-r31-dflash2-gfx1100`. In the
+MTP command replace `--config-format mistral` with `--config-format auto`
+and set `--kv-cache-memory-bytes 2113929216` (2,016 MiB per GPU). Replace
+the capture sizes and **all** speculative options at the end with:
+
+```bash
+  --compilation-config.cudagraph_capture_sizes '[1,2,3,4,5,6,8,9,12,16,18,27,36]' \
+  --speculative-config "$(printf '{"method":"dflash","model":"%s","num_speculative_tokens":8,"draft_sample_method":"probabilistic","rejection_sample_method":"standard","enable_adaptive_verification":false,"kv_cache_dtype":"auto","draft_load_config":{"load_format":"safetensors"},"num_speculative_tokens_per_batch_size":[[1,1,4],[2,2,5],[3,3,3],[4,4,2]]}' "$DRAFT")"
+```
+
+The allocator threshold saves 16 GiB by avoiding power-of-two rounding of
+four roughly 12 GiB pinned allocations. It does not remove GPU queue stalls.
+The **experimental** driver-backed host memory trial also set
+`HSA_USERPTR_FOR_PAGED_MEM=0` and `HSA_SVM_FOR_PAGED_MEM=0` for this process
+only. These are not portable ROCm interfaces. On the tested Linux
+`7.0.0-48-generic` and ROCm 10.0 stack, aggregate GTT use reached 51.54 GiB
+against an estimated 61.69 GiB shared ceiling. Do not add per-card limits
+or assume other versions honor these switches. Check backing, headroom
+and transfer integrity before using them. Omit both to use normal host memory.
+
 ## What changed and why
 
 Use `git show <commit>` to inspect each change. Start with the
@@ -197,6 +234,41 @@ as much as the fast path.
 | `b02cbb2` (R28) | Reuse parser literals, change GDP graph capture order, extend sparse attention tuning and verify vocabulary shards locally | Start replies sooner and reduce exposed communication during decode. |
 | `abab8f1` (R29) | Extend projection-first GDP capture and vocabulary sharding, and update only the two draft caches on intermediate prompt chunks | Shorten decode rounds for one to three clients and avoid computing draft outputs that prefill discards. |
 | `17af690` (R30) | Extend calibrated TP reductions and combine sparse attention partials with one RCCL gather | Reduce communication latency during one- to four-client decode while preserving BF16 reduction order. |
+| `810865e` (R31) | Add Nano DFlash2 taps, synchronize proposals and extend verification, prefill overlap and prefix offload | Keep eight trained proposals while verifying shorter prefixes and retaining the draft window on cache replay. |
+
+## R31: DFlash2 trial
+
+The target verifies 4, 5, 3 or 2 proposed tokens with one through four
+active clients. Reducing the proposal itself changes the drafter's attention.
+Ranks can disagree on scores and even sampled tokens, so they share rank
+zero's candidate IDs, conditional scores and draws together before verification.
+Ragged verification falls back to the ordinary sampler. Prefix replay requires
+the full draft window alongside the target's attention and recurrent state.
+
+In one matched start with the allocator threshold but **before** switching
+to GTT, solo decode at 18K / 68K rose from 167 / 166 to 187 / 191 tok/s.
+Two and three active clients at 18K reached 288 / 411 versus 269 / 385.
+Four at 12K / 68K reached 505 / 497 versus 477 / 473. Four agents including
+tool waits reached 311 versus 300. Fresh solo prefill at 16K / 66K / 164K
+improved 1.0% / 3.5% / 3.0%. A late mixed arrival waited 250 ms longer
+for its first token but finished 486 ms sooner.
+
+These gains were not uniform. One earlier start lost 10–14% at three and
+four clients. A real 18.6 s stall lowered pooled coding throughput by 12.2%
+in the matched start above. A separate run stalled for 23.8 s. Both coincided
+with GPU queue suspensions. Two GTT starts replayed the same coding requests
+with a worst gap of 29 ms. A third restored all 16 expected prefix boundaries
+and verified 12.31 GiB of cache transfers byte for byte. No queue suspension
+was recorded on those three starts; this does not establish long-term reliability.
+
+On the 24,570-position scoring suite, five native MTP passes reproduced
+R30 (perplexity 1.85497). Five DFlash2 passes scored 1.85619, matching
+native MTP with the same 512-token block geometry instead of 384. This
+does not imply identical generated text. DFlash2 reported 1,077,549 tokens
+of capacity. The integrated GTT build restored 99.85% on each return in
+the eight-session rotation and 99.96% near the limit. Four simultaneous
+262,144-token sequences completed without preemption. The longest observed
+streaming gap at that limit was 866 ms with no queue eviction recorded.
 
 ## R30: faster decode, especially with two or three clients
 
