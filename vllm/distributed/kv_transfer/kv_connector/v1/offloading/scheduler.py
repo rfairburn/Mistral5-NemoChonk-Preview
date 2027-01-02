@@ -826,7 +826,7 @@ class OffloadingConnectorScheduler:
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             )
-            if not group_config.requires_cow_source
+            if group_config.sliding_window_size_in_chunks is None
             for key in group_state.offload_keys[
                 complete_boundary // block_size : anchor_boundary // block_size
             ]
@@ -867,7 +867,7 @@ class OffloadingConnectorScheduler:
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             ):
-                if group_config.requires_cow_source:
+                if group_config.sliding_window_size_in_chunks is not None:
                     continue
                 key = group_state.offload_keys[bridge_chunk_idx]
                 pending |= key in (self._chunks_being_loaded or ())
@@ -929,7 +929,29 @@ class OffloadingConnectorScheduler:
         req = req_status.req
         req_context = req_status.make_req_context()
         pending = bridge_pending
-        for group_config in self.config.kv_group_configs:
+        for group_config, state in zip(
+            self.config.kv_group_configs, req_status.group_states, strict=True
+        ):
+            if group_config.is_draft_window:
+                window = group_config.load_window_size_in_chunks(boundary)
+                assert window is not None
+                block = group_config.tokens_per_chunk
+                end = boundary // block
+                start = max(
+                    req_status.num_locally_computed_tokens // block, end - window
+                )
+                keys = list(state.offload_keys[start:end])
+                if not keys or len(keys) != end - start:
+                    return False, False
+                found = self._sliding_window_lookup(
+                    keys, len(keys), req_context, probe=probe
+                )
+                if found is not None and found != len(keys):
+                    return False, False
+                pending |= found is None or any(
+                    k in (self._chunks_being_loaded or ()) for k in keys
+                )
+                continue
             key = req_status.register_boundary_key(group_config.group_idx, boundary)
             # The offload manager can report HIT as soon as the source chunk
             # is ready, while its earlier GPU load is still in flight.  Do

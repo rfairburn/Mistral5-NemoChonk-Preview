@@ -340,7 +340,9 @@ def test_captured_context_anchor_rereads_fixed_inputs():
 
 
 @pytest.mark.parametrize("lilicorr", [False, True])
-def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lilicorr):
+def test_candidate_generation_routes_scores_and_adaptive_inputs(
+    monkeypatch, lilicorr, default_vllm_config
+):
     """Both heads share the walk, including a padded request and adaptive scores."""
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
@@ -358,7 +360,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
 
     monkeypatch.setattr(DFlashSpeculator, "__init__", init_base)
     cls = LiLiCorrSpeculator if lilicorr else DFlash2Speculator
-    spec = cls(None, torch.device("cpu"))
+    spec = cls(default_vllm_config, torch.device("cpu"))
     hidden = torch.arange(36).float().view(9, 4)
     spec._run_model = lambda *args: hidden
     spec.sample_indices = torch.tensor([1, 2, 4, 5, 7, 8])
@@ -383,7 +385,8 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
         scoring_inputs.extend(args)
         return scores
 
-    def sample(*args):
+    def sample(*args, share_walk):
+        assert not share_walk
         sampling_inputs.extend(args)
         spec.candidate_sampler.scores.copy_(scores[:, :, 0])
 

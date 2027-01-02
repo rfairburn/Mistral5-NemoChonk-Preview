@@ -116,6 +116,11 @@ def update_dflash2(config_dict: dict, pre_trained_config: dict) -> None:
         if config_dict.get(key) is not None:
             pre_trained_config["dflash_config"][key] = config_dict[key]
 
+    if config_dict.get("selector_unary_soft_cap", 0):
+        pre_trained_config["dflash_config"]["final_logit_softcapping"] = float(
+            config_dict["selector_unary_soft_cap"]
+        )
+
 
 @register_speculator("dspine")
 def update_dspine(config_dict: dict, pre_trained_config: dict) -> None:

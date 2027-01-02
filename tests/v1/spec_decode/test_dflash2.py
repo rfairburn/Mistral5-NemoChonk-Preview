@@ -16,6 +16,7 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
@@ -384,7 +385,9 @@ def _stub_base(monkeypatch, draft_logits):
     monkeypatch.setattr(DFlashSpeculator, "__init__", init_base)
 
 
-def test_selector_leaves_greedy_drafting_without_proposal_logits(monkeypatch):
+def test_selector_leaves_greedy_drafting_without_proposal_logits(
+    monkeypatch, default_vllm_config
+):
     """Greedy is the default, and it caches no proposal distribution.
 
     The base class allocates draft_logits only for "probabilistic"; verification
@@ -392,9 +395,33 @@ def test_selector_leaves_greedy_drafting_without_proposal_logits(monkeypatch):
     allocating one here would claim a proposal the walk never sampled from.
     """
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(default_vllm_config, torch.device("cpu"))
 
     assert speculator.draft_logits is None
+    assert not speculator.share_walk
+
+
+def test_shared_walk_pairs_rank0_candidates_scores_and_draws(monkeypatch):
+    """Every rank needs the conditional scores of the actual draw."""
+    packets = []
+
+    def gather(packet, dim):
+        packets.append(packet)
+        return torch.cat([packets[0], packet, packet, packet], dim=dim)
+
+    monkeypatch.setattr(dflash2_speculator, "tensor_model_parallel_all_gather", gather)
+    ids = torch.arange(2 * 8 * 16).view(2, 8, 16) + 200_000
+    bits = (0x3F800000 + ids).int()
+    # Negative zero, smallest subnormal, negative infinity.
+    bits[0, 0, :3] = torch.tensor([-(2**31), 1, -(2**23)])
+    for rank in range(4):
+        candidates = ids.roll(rank, dims=-1)
+        scores = (bits + rank).view(torch.float32)
+        tokens = candidates[..., 0].contiguous()
+        shared = dflash2_speculator._share_walk(candidates, scores, tokens)
+        assert torch.equal(shared, ids)
+        assert torch.equal(scores.view(torch.int32), bits)
+        assert torch.equal(tokens, ids[..., 0])
 
 
 def test_selector_asks_for_fp32_proposal_logits():

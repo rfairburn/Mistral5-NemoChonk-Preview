@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -65,6 +66,10 @@ class GroupOffloadConfig(NamedTuple):
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    @property
+    def is_draft_window(self) -> bool:
+        return self.manager_cls is DFlashSlidingWindowManager
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
@@ -224,6 +229,25 @@ class SchedulerOffloadConfig(NamedTuple):
             and has_partial_recurrent_group
             and all(
                 config.sliding_window_size_in_chunks is None
+                or (
+                    config.is_draft_window
+                    and StoreTrigger.ON_COMPUTE in store_triggers
+                    and config.tokens_per_block
+                    == cache_hit_alignment
+                    == spec.tokens_per_hash
+                    == 512
+                    and config.sliding_window_size_in_chunks == 4
+                    and isinstance(
+                        config.manager_config.params, DFlashSlidingWindowManager.Params
+                    )
+                    and config.manager_config.params.sliding_window == 2048
+                    and not config.manager_config.params.extra_retained_tokens
+                    and dcp_world_size == 4
+                    and alignment_tokens == 2048
+                    and retention_interval == 0
+                    and getattr(vllm_config.speculative_config, "method", None)
+                    == "dflash"
+                )
                 or (
                     config.requires_cow_source
                     and alignment_tokens % config.tokens_per_block == 0

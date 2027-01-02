@@ -107,6 +107,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     HiSparseHostManager,
     SlidingWindowManager,
 )
@@ -480,6 +481,7 @@ def _make_real_partial_tail_request(
     num_tokens: int = 30,
     *,
     resumable: bool = False,
+    hash_block_size: int = 4,
 ) -> Request:
     init_none_hash(sha256)
     request = Request(
@@ -488,7 +490,7 @@ def _make_real_partial_tail_request(
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
         block_hasher=get_request_block_hasher(
-            4, sha256, scheduler.num_hash_lookahead_tokens
+            hash_block_size, sha256, scheduler.num_hash_lookahead_tokens
         ),
         resumable=resumable,
     )
@@ -1458,6 +1460,140 @@ def test_partial_tail_lookup_delays_duplicate_inflight_load():
 
     assert scheduler.get_num_new_matched_tokens(second, 16) == (None, False)
     assert len(scheduler._job_statuses) == 1
+
+
+def _make_draft_tail_scheduler() -> OffloadingConnectorScheduler:
+    """2048-token attention chunks (512 x DCP 4) next to unsharded 512-token
+    Mamba blocks and a DFlash draft window of four 512-token blocks."""
+    vllm_config = _make_vllm_config(
+        tensor_parallel_size=4, decode_context_parallel_size=4
+    )
+    vllm_config.cache_config.prefix_cache_retention_interval = 0
+    speculative = SpeculativeConfig(model="ngram", num_speculative_tokens=8)
+    speculative.method = "dflash"
+    vllm_config.speculative_config = speculative
+    attention = AttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    mamba = mamba_layer(
+        block_size=512,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        enable_prefix_caching=True,
+    )
+    draft = DFlashSlidingWindowManager.layer_config(
+        replace(attention, dcp_sharded=False), sliding_window=2048
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], attention),
+            make_kv_cache_group(["mamba"], mamba),
+            make_kv_cache_group(["draft"], draft),
+        ],
+        cache_hit_alignment_tokens=512,
+    )
+    kv_cache_config = as_single_stage(kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    spec.manager = CPUOffloadingManager(num_chunks=16)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert scheduler.config.supports_partial_tail
+    return scheduler
+
+
+def _store_draft_tails(
+    scheduler: OffloadingConnectorScheduler,
+    request: Request,
+    missing_draft_boundary: int | None = None,
+) -> None:
+    """Store all that the tails at 3072 and 3584 load, except one draft block."""
+    state = scheduler._req_status[request.request_id]
+    boundaries = {
+        0: (2048, 3072, 3584),
+        1: (3072, 3584),
+        2: (1536, 2048, 2560, 3072, 3584),
+    }
+    keys = [
+        state.register_boundary_key(group_idx, boundary)
+        for group_idx, group_boundaries in boundaries.items()
+        for boundary in group_boundaries
+        if (group_idx, boundary) != (2, missing_draft_boundary)
+    ]
+    manager = scheduler.manager
+    assert isinstance(manager, CPUOffloadingManager)
+    context = state.make_req_context()
+    manager.prepare_store(keys, context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(keys, context, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "boundary,hit_while_missing", [(2048, 0), (2560, 0), (3072, 0), (3584, 3072)]
+)
+def test_draft_tail_hit_requires_every_window_block(boundary, hit_while_missing):
+    """A missing draft block rules out the tails whose window holds it, and a
+    block that is still being stored defers the request."""
+    scheduler = _make_draft_tail_scheduler()
+    request = _make_real_partial_tail_request(
+        scheduler, "req", 4095, hash_block_size=512
+    )
+    _store_draft_tails(scheduler, request, missing_draft_boundary=boundary)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (
+        hit_while_missing,
+        hit_while_missing > 0,
+    )
+
+    state = scheduler._req_status["req"]
+    manager = scheduler.manager
+    assert isinstance(manager, CPUOffloadingManager)
+    keys = [state.register_boundary_key(2, boundary)]
+    context = state.make_req_context()
+    manager.prepare_store(keys, context, trigger=StoreTrigger.ON_COMPUTE)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    manager.complete_store(keys, context, trigger=StoreTrigger.ON_COMPUTE)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (3584, True)
+
+
+@pytest.mark.cpu_test
+def test_draft_tail_hit_waits_for_inflight_draft_blocks():
+    """The second request's tail at 3072 shares only draft blocks with the first
+    request's in-flight load of the tail at 3584."""
+    scheduler = _make_draft_tail_scheduler()
+    first = _make_real_partial_tail_request(
+        scheduler, "first", 4095, hash_block_size=512
+    )
+    second = _make_real_partial_tail_request(
+        scheduler, "second", 3100, hash_block_size=512
+    )
+    _store_draft_tails(scheduler, first)
+    assert scheduler.get_num_new_matched_tokens(second, 2048) == (1024, True)
+
+    assert scheduler.get_num_new_matched_tokens(first, 2048) == (1536, True)
+    null = KVCacheBlock(0, is_null=True)
+    blocks = KVCacheBlocks(
+        (
+            [KVCacheBlock(11), KVCacheBlock(12)],
+            [null] * 6 + [KVCacheBlock(21)],
+            [null] * 4 + [KVCacheBlock(i) for i in (35, 36, 37)],
+        )
+    )
+    scheduler.update_state_after_alloc(first, blocks, 1536)
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert scheduler.get_num_new_matched_tokens(second, 2048) == (None, False)
+
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(
+                    meta.load_jobs, scheduler.config.num_workers
+                )
+            )
+        )
+    )
+    assert scheduler.get_num_new_matched_tokens(second, 2048) == (1024, True)
 
 
 class _LockedCPUOffloadingManager(CPUOffloadingManager):

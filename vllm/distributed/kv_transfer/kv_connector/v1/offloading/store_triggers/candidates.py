@@ -325,10 +325,18 @@ def _reachable_store_block_mask(
             ),
             extra_retained_tokens=0,
         )
+    alignment = config.alignment_tokens
+    if config.supports_partial_tail and group_config.is_draft_window:
+        # The connector loads a whole window ending at the reusable checkpoint.
+        alignment = config.cache_hit_alignment_tokens
+        assert alignment is not None
+        reachable_boundaries = tuple(
+            b // alignment * alignment for b in reachable_boundaries
+        )
     return group_config.manager_cls.reachable_block_mask(
         start_block=start_chunk_idx * blocks_per_chunk,
         end_block=end_chunk_idx * blocks_per_chunk,
-        alignment_tokens=config.alignment_tokens,
+        alignment_tokens=alignment,
         block_size=group_config.block_size,
         manager_config=manager_config,
         retention_interval=config.retention_interval,

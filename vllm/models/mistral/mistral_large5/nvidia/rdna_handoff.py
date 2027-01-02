@@ -16,7 +16,7 @@ logger = init_logger(__name__)
 
 _MIXED_ROWS = (8067, 8070, 8073)
 _GDP_ROWS = (8064, *_MIXED_ROWS)
-_DECODE_ROWS = (3, 6, 9, 12)
+_DECODE_ROWS = (3, 5, 6, 9, 12)
 # Distinguish all four-input BF16 addition trees at every position.
 _PROBES = (
     (238, 172, 103, -99),
@@ -96,7 +96,7 @@ def _ring_sum(Parts, Output, rank, rows, cut, stride):
 
 def _combine(parts: torch.Tensor, rank: int | None, rows: int) -> torch.Tensor:
     if rank is None:
-        assert parts.shape == (4, rows, 3072) and rows in _GDP_ROWS
+        assert parts.shape == (4, rows, 3072) and rows in (*_GDP_ROWS, 8192)
         rank = 0
         result = parts.new_empty((rows, 3072))
     else:
@@ -157,8 +157,8 @@ class DecodeReduction:
     @staticmethod
     def join(parts: torch.Tensor, dst: torch.Tensor) -> None:
         rows, size = dst.size(0), dst.numel()
-        # RCCL reduces three rows on a single channel.
-        cut = size if rows == 3 else _channel_start(rows)
+        # RCCL reduces three and five rows on a single channel.
+        cut = size if rows in (3, 5) else _channel_start(rows)
         _decode_sum[(size // 256,)](parts, dst, size, cut, num_warps=4)
 
     @classmethod
@@ -238,6 +238,7 @@ class GDPOutput:
         self.tested = False
         self.ready = None
         self.decode: DecodeReduction | None = None
+        self.rows: tuple[int, ...] = _GDP_ROWS
         self.weights: dict[str, torch.Tensor | None] = {}
 
     def invalidate(self) -> None:
@@ -269,7 +270,7 @@ class GDPOutput:
         bad = torch.full((1,), int(not ok), device=comm.device, dtype=torch.int32)
         if comm.all_reduce(bad).item():
             return
-        for m in _GDP_ROWS:
+        for m in self.rows:
             parts = torch.empty((4, m, 3072), device=comm.device, dtype=torch.bfloat16)
             for values in _PROBES:
                 for part, value in zip(parts, values, strict=True):
@@ -298,7 +299,7 @@ class GDPOutput:
         comm.all_gather(weight, w)
         gen = torch.Generator(device=w.device).manual_seed(536 + comm.rank)
         x = w.new_empty((8192, 384)).normal_(generator=gen)
-        for m in _GDP_ROWS:
+        for m in self.rows:
             parts = self._partials(x[:m], weight, comm)
             local = proj.quant_method.apply(proj, x[:m], bias=None)
             ref = get_tp_group().all_reduce(local)
@@ -326,7 +327,7 @@ class GDPOutput:
             result = torch.empty_like(partial)
             self.decode.reduce(comm, partial, result)
             return result
-        if m not in _GDP_ROWS and not (profile and m == 8192):
+        if m not in self.rows and not (profile and m == 8192):
             return None
         if torch.cuda.is_current_stream_capturing():
             return None
@@ -343,7 +344,7 @@ class GDPOutput:
         ):
             return None
         key = layer.prefix
-        if m == 8192:
+        if profile and m == 8192:
             if key not in self.weights:
                 self.weights[key] = self._check_layer(layer.o_proj, comm)
             return None
@@ -453,7 +454,9 @@ class MixedReduction:
         qkv = x.new_empty((8192, 4608))
         for j in range(4):
             _project_stripe(x, projection, qkv, j, 512)
-        for rows in _MIXED_ROWS:
+        for rows in self.output.rows:
+            if rows == 8064:
+                continue
             compare(
                 qkv[:rows],
                 torch.ops.vllm.rocm_unquantized_gemm(x[:rows], projection, None),
@@ -473,14 +476,16 @@ class MixedReduction:
             del partial, ref, valid
         return not comm.all_reduce(bad).item()
 
-    def supports(self, comm, side: torch.cuda.Stream, src: torch.Tensor) -> bool:
+    def supports(
+        self, comm, side: torch.cuda.Stream, src: torch.Tensor, *, stripe=False
+    ) -> bool:
         return (
             self.ready is not None
             and self.ready[0] is comm
             and self.ready[1] is comm.comm
             and self.ready[2] is side
             and not comm._stream_comms
-            and src.size(0) in _MIXED_ROWS
+            and src.size(0) in ((8192,) if stripe else _MIXED_ROWS)
             and src.size(1) == 3072
             and src.dtype == torch.bfloat16
             and not torch.cuda.is_current_stream_capturing()
@@ -691,7 +696,7 @@ def read_gdp(
         return updated, normed, shortcut, qkv
     qkv = None
     if events:
-        assert len(events) == 4 and (rows == 8064 or padded != rows)
+        assert len(events) == 4 and (rows in (8064, 8192) or padded != rows)
         qkv = mixer.new_empty((padded, 4608))
     parts = len(events) or 1
     count = padded // parts

@@ -54,9 +54,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
     ) -> int | None:
         # The aligned boundary and CoW sources come from the scheduler output.
         # The partial tail reads the request's block ids only of full-attention
-        # groups: supports_partial_tail excludes sliding-window groups that are
-        # not CoW sources. A source block the scheduler zeroed after reuse is
-        # skipped in _build_partial_tail_store_jobs.
+        # groups. The draft window is stored on compute. Skip zeroed source
+        # blocks in _build_partial_tail_store_jobs.
         return None
 
     @override
@@ -116,6 +115,10 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     self._config.kv_group_configs, req_status.group_states
                 )
             }
+            if any(
+                g.is_draft_window for g in self._config.kv_group_configs
+            ) and boundary > req_status.num_offloadable_tokens(boundary):
+                continue
             max_boundary = min(
                 req.num_prompt_tokens,
                 req_status.max_offload_tokens or req.num_prompt_tokens,
@@ -139,9 +142,16 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 for config_group_idx, group in enumerate(self._config.kv_group_configs)
             ):
                 continue
+            selected = [
+                i
+                for i, group in enumerate(self._config.kv_group_configs)
+                if not group.is_draft_window
+            ]
             keys = [
-                req_status.register_boundary_key(group.group_idx, boundary)
-                for group in self._config.kv_group_configs
+                req_status.register_boundary_key(
+                    self._config.kv_group_configs[i].group_idx, boundary
+                )
+                for i in selected
             ]
             block_ids = [
                 cow_blocks[group.group_idx]
@@ -151,7 +161,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 ]
                 for config_group_idx, group in enumerate(self._config.kv_group_configs)
             ]
-            if any(block_id == 0 for block_id in block_ids):
+            if any(block_ids[i] == 0 for i in selected):
                 # The scheduler zeroed a source block after it was reused.
                 continue
 
@@ -166,15 +176,14 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             if not store_output.keys_to_store:
                 continue
 
-            for group_config, key in zip(self._config.kv_group_configs, keys):
+            for i, key in zip(selected, keys, strict=True):
+                group_config = self._config.kv_group_configs[i]
                 if key in store_output.keys_to_store:
                     self._events_tracker.record_partial_store(
                         req, group_config, boundary, key
                     )
 
-            group_by_key = {
-                key: config_group_idx for config_group_idx, key in enumerate(keys)
-            }
+            group_by_key = {key: i for i, key in zip(selected, keys, strict=True)}
             accepted_groups = [group_by_key[key] for key in store_output.keys_to_store]
             group_sizes = [0] * len(self._config.kv_group_configs)
             block_indices = [0] * len(self._config.kv_group_configs)

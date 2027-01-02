@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -112,6 +113,18 @@ def _cache_draft_logits_kernel(
     tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
 
 
+def _share_walk(ids, scores, tokens):
+    # Keep the draw paired with the conditional distribution that produced it.
+    parts = [x.view(torch.int32).flatten() for x in (ids, scores, tokens)]
+    packed = torch.cat(parts)
+    gathered = tensor_model_parallel_all_gather(packed, dim=0)
+    root = gathered[: packed.numel()]
+    i, s, t = root.split([x.numel() for x in parts])
+    scores.copy_(s.view(scores.dtype).view_as(scores))
+    tokens.copy_(t.view(tokens.dtype).view_as(tokens))
+    return i.view(ids.dtype).view_as(ids)
+
+
 class CandidateSampler:
     """The shared DFlash2/LiLiCorr candidate walk and realized proposal cache."""
 
@@ -139,6 +152,7 @@ class CandidateSampler:
         draft_tokens: torch.Tensor,
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
+        share_walk: bool = False,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
@@ -161,6 +175,10 @@ class CandidateSampler:
             num_warps=1,
         )
 
+        if share_walk:
+            candidate_ids = _share_walk(
+                candidate_ids, self.scores[:num_reqs], draft_tokens[:num_reqs]
+            )
         if draft_logits is not None:
             self._cache_draft_logits(
                 candidate_ids,
@@ -201,6 +219,12 @@ class DFlash2Speculator(DFlashSpeculator):
         super().__init__(vllm_config, device)
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.top_k = int(draft_config[self._candidate_top_k_key])
+        self.share_walk = (
+            type(self) is DFlash2Speculator
+            and vllm_config.parallel_config.tensor_parallel_size > 1
+            and getattr(vllm_config.model_config.hf_text_config, "model_type", None)
+            == "mistral_large5"
+        )
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
@@ -239,6 +263,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_tokens,
             self.draft_logits,
             self.use_fp64_gumbel,
+            share_walk=self.share_walk,
         )
         if self.enable_adaptive_verification:
             num_sample = num_reqs * self.num_speculative_steps

@@ -885,7 +885,13 @@ def test_ml5_mixed_shared_ring(rows: int, cut: int):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize(
     "rows,chunks",
-    [(3, (2304,)), (6, (3072, 1536)), (9, (4096, 2816)), (12, (5120, 4096))],
+    [
+        (3, (2304,)),
+        (5, (3840,)),
+        (6, (3072, 1536)),
+        (9, (4096, 2816)),
+        (12, (5120, 4096)),
+    ],
 )
 def test_ml5_decode_ring(rows: int, chunks: tuple[int, ...]):
     """Each quarter of each RCCL channel ends on a different rank."""
@@ -918,7 +924,7 @@ def test_ml5_decode_ring(rows: int, chunks: tuple[int, ...]):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("rows", [3, 6, 9, 12])
+@pytest.mark.parametrize("rows", [3, 5, 6, 9, 12])
 def test_ml5_decode_dcp_join(rows: int):
     """Packed partials match the stock LSE correction summed in ring order."""
     from vllm.models.mistral.mistral_large5.nvidia.rdna_dcp import join, pack
@@ -1005,7 +1011,7 @@ def _decode_plan_worker(rank: int, init_method: str) -> None:
             plan = output.decode = DecodeReduction()
             plan.calibrate(comm, side)
             assert plan.ready is not None and plan.dcp is not None
-            assert plan.ready[2] == plan.dcp[2] == (3, 6, 9, 12)
+            assert plan.ready[2] == plan.dcp[2] == (3, 5, 6, 9, 12)
 
             manager = MLADCPManager(
                 vllm_config=config,
@@ -1021,7 +1027,7 @@ def _decode_plan_worker(rank: int, init_method: str) -> None:
             )
             full, piecewise = CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE
             gen = torch.Generator(device=device).manual_seed(rank)
-            for rows in (3, 6, 9, 12):
+            for rows in (3, 5, 6, 9, 12):
                 x = torch.randn(rows, 3072, generator=gen, device=device).bfloat16()
                 out = torch.randn(rows, 16, 256, generator=gen, device=device)
                 out = out.bfloat16()

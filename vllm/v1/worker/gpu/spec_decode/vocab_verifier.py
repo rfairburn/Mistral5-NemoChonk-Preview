@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 _VOCAB = 262144
 _SHARD = _VOCAB // 4
+# Draft tokens verified per request, by method. The largest is the proposal width.
+_WIDTHS = {"mtp": (2,), "dflash": (2, 3, 4, 5, 8)}
 
 
 class VocabVerifier:
@@ -43,13 +45,16 @@ class VocabVerifier:
         head: "ParallelLMHead",
         sampler: Sampler,
         draft: DraftLogitsCache,
+        widths: tuple[int, ...],
     ) -> None:
         self.comm = comm
         self.processor = processor
         self.head = head
         self.sampler = sampler
         self.draft = draft
-        self.grammar = StructuredOutputsWorker(_SHARD, mask_stride=3)
+        self.widths = widths
+        # Bitmasks cover the proposal width, even if fewer tokens are verified.
+        self.grammar = StructuredOutputsWorker(_SHARD, mask_stride=widths[-1] + 1)
 
     @classmethod
     def create(
@@ -71,8 +76,9 @@ class VocabVerifier:
             or parallel.prefill_context_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
             or parallel.enable_batch_sharded_sampling
-            or spec.method != "mtp"
-            or spec.num_speculative_tokens != 2
+            or spec.method not in _WIDTHS
+            or spec.num_speculative_tokens != _WIDTHS[spec.method][-1]
+            or runner.decode_query_len != spec.num_speculative_tokens + 1
             or spec.draft_sample_method != "probabilistic"
             or spec.rejection_sample_method != "standard"
             or spec.enable_adaptive_verification
@@ -86,6 +92,14 @@ class VocabVerifier:
 
         if type(runner.model) is not MistralLarge5ForConditionalGeneration:
             return None
+        if spec.method == "dflash":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+                DFlash2Speculator,
+            )
+
+            if type(runner.speculator) is not DFlash2Speculator:
+                return None
+        widths = _WIDTHS[spec.method]
         lm = runner.model.language_model
         head = lm.lm_head
         processor = lm.logits_processor
@@ -112,7 +126,7 @@ class VocabVerifier:
             and head.weight.stride() == (3136, 1)
             and draft is not None
             and draft.row_mapping is None
-            and draft.values.shape[1:] == (2, _VOCAB)
+            and draft.values.shape[1:] == (widths[-1], _VOCAB)
             and draft.values.stride(-1) == 1
             and draft.values.dtype == torch.float32
             and type(runner.rejection_sampler) is RejectionSampler
@@ -131,25 +145,34 @@ class VocabVerifier:
         if votes.item() != 4:
             return None
         assert comm is not None and sampler is not None and draft is not None
-        logger.info("Enabled ML5 vocabulary-sharded verification for MTP2 decode.")
-        return cls(comm, processor, head, sampler, draft)
+        logger.info(
+            "Enabled ML5 vocabulary-sharded verification for %s decode of %s tokens.",
+            spec.method,
+            widths,
+        )
+        return cls(comm, processor, head, sampler, draft, widths)
 
     def supports(self, batch: InputBatch, grammar: GrammarOutput | None) -> bool:
         # Only replicated host metadata may select the collective sequence.
         n = batch.num_reqs
+        if n not in (1, 2, 3, 4):
+            return False
+        width = batch.num_draft_tokens // n
         if (
-            n not in (1, 2, 3, 4)
+            width not in self.widths
             or batch.has_prefill
             or not batch.decode_graph_eligible
-            or batch.num_draft_tokens != 2 * n
-            or batch.logits_indices.numel() != 3 * n
-            or not np.array_equal(batch.cu_num_logits_np, np.arange(n + 1) * 3)
+            or batch.num_draft_tokens != width * n
+            or batch.logits_indices.numel() != (width + 1) * n
+            or not np.array_equal(
+                batch.cu_num_logits_np, np.arange(n + 1) * (width + 1)
+            )
         ):
             return False
         if grammar is not None:
             mask = grammar.grammar_bitmask
             if mask.dtype != np.int32 or mask.shape != (
-                len(grammar.structured_output_request_ids) * 3,
+                len(grammar.structured_output_request_ids) * self.grammar.mask_stride,
                 _VOCAB // 32,
             ):
                 return False

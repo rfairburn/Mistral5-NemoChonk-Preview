@@ -52,9 +52,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsMambaPrefixCaching,
     SupportsPP,
 )
@@ -461,7 +463,7 @@ def _fork_experts(
     src = shortcut.clone()
     entry.stream.wait_stream(main)
     projection = None
-    if capture and rows in (3, 6, 9, 12) and entry.gdp and qkv is not None:
+    if capture and rows in (3, 5, 6, 9, 12) and entry.gdp and qkv is not None:
         # Capture the mixer branch first so HIP schedules its RCCL reduction
         # on the mixer queue rather than behind the experts' W2.
         projection = torch.ops.vllm.rocm_unquantized_gemm(*qkv, None)
@@ -745,8 +747,23 @@ def _prepare_ffn(
         entry.check_owner("routed")
     striped = (
         entry.pending is not None
-        and mixer.size(0) == 8064
         and not torch.cuda.is_current_stream_capturing()
+        and (
+            mixer.size(0) == 8064
+            or (
+                mixer.size(0) == 8192
+                and entry.local_shared
+                and entry.mixed is not None
+                and 8192 in entry.mixed.output.rows
+                and get_forward_context().attn_metadata is not None
+                and entry.mixed.supports(
+                    getattr(get_tp_group().device_communicator, "pynccl_comm", None),
+                    entry.stream,
+                    mixer,
+                    stripe=True,
+                )
+            )
+        )
     )
     if striped:
         # Keep exactly the same contiguous shared-expert GEMM on each rank.
@@ -1383,7 +1400,7 @@ class MistralLarge5DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class MistralLarge5Model(nn.Module):
+class MistralLarge5Model(nn.Module, EagleModelMixin):
     """ML5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
 
     sp_residual: SPResidual | None = None
@@ -1541,16 +1558,31 @@ class MistralLarge5Model(nn.Module):
             s = vllm_config.speculative_config
             if (
                 s is not None
-                and s.method == "mtp"
-                and s.num_speculative_tokens == 2
-                and not s.parallel_drafting
-                and not s.num_speculative_tokens_per_batch_size
+                and (
+                    (
+                        s.method == "mtp"
+                        and s.num_speculative_tokens == 2
+                        and not s.parallel_drafting
+                        and not s.num_speculative_tokens_per_batch_size
+                    )
+                    or (
+                        s.method == "dflash"
+                        and s.num_speculative_tokens == 8
+                        and s.draft_sample_method == "probabilistic"
+                        and s.rejection_sample_method == "standard"
+                        and s.num_speculative_tokens_per_batch_size
+                        and tuple(map(tuple, s.num_speculative_tokens_per_batch_size))
+                        == ((1, 1, 4), (2, 2, 5), (3, 3, 3), (4, 4, 2))
+                    )
+                )
                 and not s.enable_adaptive_verification
                 and vllm_config.scheduler_config.max_num_seqs == 4
             ):
                 from .rdna_handoff import DecodeReduction
 
                 mixed.output.decode = DecodeReduction()
+                if s.method == "dflash":
+                    mixed.output.rows = (*mixed.output.rows, 8192)
             for spec, layer in zip(self.layer_specs, self.layers, strict=True):
                 if layer.overlap_gather and layer.mixer_overlap_name is not None:
                     entry = context[layer.mixer_overlap_name]
@@ -1589,7 +1621,7 @@ class MistralLarge5Model(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -1604,7 +1636,19 @@ class MistralLarge5Model(nn.Module):
             residual_streams = intermediate_tensors["hidden_states"]
 
         num_tokens = positions.shape[-1]
+        taps = self.aux_hidden_state_layers
+        if taps and (
+            self.start_layer != 0
+            or self.end_layer != len(self.layer_specs)
+            or taps[0] < 0
+            or taps[-1] > self.end_layer
+        ):
+            raise ValueError("ML5 auxiliary capture requires a complete local decoder")
         if self.sp_residual is not None and self.sp_residual.applies(num_tokens):
+            if taps:
+                raise RuntimeError(
+                    "ML5 auxiliary capture requires non-sharded residuals"
+                )
             residual_streams = sp_shard(residual_streams)
             with self.sp_residual.active():
                 block_input: tuple[WideReadResult, ...] | None = None
@@ -1618,8 +1662,24 @@ class MistralLarge5Model(nn.Module):
             return gather(block_input[0][0])
 
         block_input = None
+        captured: list[torch.Tensor] = []
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
+            if idx in taps:
+                # Tap zero is the unmodified embedding. Each later mixer gets
+                # its own learned residual mixture before RMS normalization.
+                if idx == 0:
+                    captured.append(
+                        residual_streams[:, : self.config.hidden_size]
+                        .to(self.norm.weight.dtype)
+                        .contiguous()
+                    )
+                else:
+                    captured.append(
+                        layer.attention_wide_residual.read(residual_streams).to(
+                            self.norm.weight.dtype
+                        )
+                    )
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
@@ -1630,8 +1690,19 @@ class MistralLarge5Model(nn.Module):
         if block_input is not None:
             output = block_input[0][0]
             assert output is not None
-            return output
-        return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        else:
+            output = self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        if taps:
+            if self.end_layer in taps:
+                # Capture the final residual before normalization.
+                captured.append(
+                    self.wide_residual_readout.read(residual_streams).to(
+                        self.norm.weight.dtype
+                    )
+                )
+            assert len(captured) == len(taps)
+            return output, captured
+        return output
 
 
 class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -1850,6 +1921,7 @@ def prepare_ml5_weights(
 class MistralLarge5ForCausalLM(
     nn.Module,
     MistralLarge5HybridState,
+    SupportsEagle3,
     SupportsPP,
     MixtureOfExperts,
 ):
@@ -1972,7 +2044,7 @@ class MistralLarge5ForCausalLM(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

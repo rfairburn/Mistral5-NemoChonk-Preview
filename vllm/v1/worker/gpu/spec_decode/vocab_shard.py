@@ -144,7 +144,10 @@ def vocab_sharded_rejection_sample(
     assert draft_logits.stride(-1) == 1
     assert num_shards == comm.world_size == 4 and rank == comm.rank
     assert local_vocab_size == 65536 and vocab_size == 262144
-    assert num_speculative_steps == 2 and num_logits == 3 * num_reqs
+    # Every request verifies the same number of its cached draft steps.
+    num_draft_tokens = num_logits // num_reqs - 1
+    assert num_logits == num_reqs * (num_draft_tokens + 1)
+    assert 0 < num_draft_tokens <= num_speculative_steps
 
     # The block sizes of min_p and resampling are the same.
     local_num_blocks = local_vocab_size // RESAMPLE_BLOCK_SIZE
